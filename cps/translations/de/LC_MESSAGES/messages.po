@@ -5612,11 +5612,11 @@ msgstr "Ansicht"
 
 #: cps/spa_strings.py:758
 msgid "Waiting for you to authorise…"
-msgstr ""
+msgstr "Warten auf authorisierung..."
 
 #: cps/spa_strings.py:759 cps/templates/cover_picker.html:40
 msgid "When locked, fetching metadata will not overwrite this cover."
-msgstr ""
+msgstr "Wenn fixiert, wird die Madatensuche dieses Cover nicht überschreiben"
 
 #: cps/spa_strings.py:760 cps/templates/detail.html:1023
 msgid "When reading progress was first synced"
@@ -5629,11 +5629,11 @@ msgstr "Bibliothek konvertieren"
 
 #: cps/spa_strings.py:762
 msgid "Your browser cannot play this audio format."
-msgstr ""
+msgstr "Ihr Browser kann dieses Audio-Format nicht abspielen."
 
 #: cps/spa_strings.py:763
 msgid "Your personal digital library"
-msgstr ""
+msgstr "Ihre persönliche digitale Bibliothek"
 
 #: cps/spa_strings.py:764
 msgid "Your saved e-reader address is shown — change it for this send only."
@@ -5690,7 +5690,7 @@ msgstr "KOReader-Fortschritt"
 
 #: cps/spa_strings.py:775
 msgid "all rules"
-msgstr ""
+msgstr "alle Regeln"
 
 #: cps/spa_strings.py:776
 #, fuzzy
@@ -5714,11 +5714,11 @@ msgstr "Zu Regal hinzufügen"
 
 #: cps/spa_strings.py:780
 msgid "contains"
-msgstr ""
+msgstr "Inhalt"
 
 #: cps/spa_strings.py:781
 msgid "copies"
-msgstr ""
+msgstr "Kopien"
 
 #: cps/spa_strings.py:782
 #, fuzzy
@@ -5732,7 +5732,7 @@ msgstr "EPUB-Leser"
 
 #: cps/spa_strings.py:784
 msgid "e.g. Unread sci-fi"
-msgstr ""
+msgstr "z.B. Ungelesen Sci-Fi"
 
 #: cps/spa_strings.py:785
 #, fuzzy
@@ -5741,7 +5741,7 @@ msgstr "E-Reader E-Mail-Betreff"
 
 #: cps/spa_strings.py:786
 msgid "ends with"
-msgstr ""
+msgstr "hört auf mit"
 
 #: cps/spa_strings.py:787
 #, fuzzy
@@ -5770,7 +5770,7 @@ msgstr ""
 
 #: cps/spa_strings.py:793
 msgid "value"
-msgstr ""
+msgstr "Wert"
 
 #: cps/spa_strings.py:794
 msgid "you"
@@ -5803,7 +5803,7 @@ msgstr "Titelbild"
 
 #: cps/spa_strings.py:800
 msgid "← Back to book"
-msgstr ""
+msgstr "zurück zum Buch"
 
 #: cps/spa_strings.py:801
 #, fuzzy
@@ -6122,7 +6122,7 @@ msgstr "Registrieren"
 
 #: cps/web.py:2520 cps/web.py:2680
 msgid "Connection error to limiter backend, please contact your administrator"
-msgstr "Verbindugnsfehler zu Limiter Backend, bitte Administrator kontaktieren"
+msgstr "Verbindungsfehler zu Limiter Backend, bitte Administrator kontaktieren"
 
 #: cps/web.py:2525 cps/web.py:2577
 msgid ""
@@ -6399,7 +6399,7 @@ msgstr "Dubletten-Scan abgeschlossen: %(count)s Gruppen automatisch bereinigt"
 
 #: cps/tasks/hardcover_sync.py:41
 msgid "Syncing shelf additions to Hardcover"
-msgstr ""
+msgstr "Synchronisieren Regalerweiterungen mit Hardcover"
 
 #: cps/tasks/hardcover_sync.py:119
 #, fuzzy
@@ -6456,12 +6456,12 @@ msgstr ""
 #: cps/templates/_book_organizer.html:21
 #, fuzzy
 msgid "Change sort order"
-msgstr "Passwort ändern"
+msgstr "Sortierregeln ändern"
 
 #: cps/templates/_book_organizer.html:48 cps/templates/_book_organizer.html:49
 #, fuzzy
 msgid "Select multiple books"
-msgstr "Bitte zuerst ein Buch auswählen"
+msgstr "Bitte mehrere auswählen"
 
 #: cps/templates/_book_organizer.html:62 cps/templates/_book_organizer.html:63
 #, fuzzy
@@ -6475,7 +6475,7 @@ msgstr "Benutzereinstellungen"
 
 #: cps/templates/_book_organizer.html:84
 msgid "Hide shelf badges on covers"
-msgstr ""
+msgstr "Verstecke Regalmarkierungen auf Buchumschläge"
 
 #: cps/templates/_book_organizer.html:93
 #, fuzzy
@@ -6531,14 +6531,14 @@ msgstr "Erstellt (älteste zuerst)"
 #: cps/templates/_book_organizer.html:271
 #: cps/templates/_book_organizer.html:298
 msgid "Title A → Z"
-msgstr ""
+msgstr "Titel A → Z"
 
 #: cps/templates/_book_organizer.html:200
 #: cps/templates/_book_organizer.html:227
 #: cps/templates/_book_organizer.html:274
 #: cps/templates/_book_organizer.html:301
 msgid "Title Z → A"
-msgstr ""
+msgstr "Titel Z → A"
 
 #: cps/templates/_book_organizer.html:203
 #: cps/templates/_book_organizer.html:230
@@ -6560,7 +6560,7 @@ msgstr "Autor"
 #: cps/templates/_book_organizer.html:310
 #, fuzzy
 msgid "Published, newest first"
-msgstr "Erstellt (neueste zuerst)"
+msgstr "Veröffentlicht (neueste zuerst)"
 
 #: cps/templates/_book_organizer.html:212
 #: cps/templates/_book_organizer.html:239
@@ -6568,15 +6568,15 @@ msgstr "Erstellt (neueste zuerst)"
 #: cps/templates/_book_organizer.html:313
 #, fuzzy
 msgid "Published, oldest first"
-msgstr "Erstellt (älteste zuerst)"
+msgstr "Veröffentlicht (älteste zuerst)"
 
 #: cps/templates/_book_organizer.html:245
 msgid "Series number, ascending"
-msgstr ""
+msgstr "Seriennummer, aufsteigend"
 
 #: cps/templates/_book_organizer.html:248
 msgid "Series number, descending"
-msgstr ""
+msgstr "Seriennummer, absteigend"
 
 #: cps/templates/_book_organizer.html:316
 #, fuzzy
@@ -6691,7 +6691,7 @@ msgstr "Reverse Proxy Header Name"
 
 #: cps/templates/admin.html:165
 msgid "NextGen Settings"
-msgstr ""
+msgstr "NextGen Einstellungen"
 
 #: cps/templates/admin.html:166
 msgid "Edit Basic Configuration"
@@ -6745,11 +6745,11 @@ msgstr ""
 
 #: cps/templates/admin.html:210
 msgid "Show NextGen Stats"
-msgstr ""
+msgstr "Zeige NextGen Statistiken"
 
 #: cps/templates/admin.html:211
 msgid "Check NextGen Status"
-msgstr ""
+msgstr "Prüfe NextGen Status"
 
 #: cps/templates/admin.html:212
 msgid "Setup KOReader Sync"
@@ -6757,7 +6757,7 @@ msgstr "KOReader Sync einrichten"
 
 #: cps/templates/admin.html:215
 msgid "NextGen Library Conversion Service"
-msgstr ""
+msgstr "NextGen Bibliotheks-Konvertierung"
 
 #: cps/templates/admin.html:216
 msgid "NextGen EPUB Fixer Service"
@@ -6787,7 +6787,7 @@ msgstr ""
 
 #: cps/templates/admin.html:229
 msgid "Get Support Pack"
-msgstr ""
+msgstr "Support-Paket abrufen"
 
 #: cps/templates/admin.html:230
 msgid ""
@@ -6825,12 +6825,12 @@ msgstr "Details"
 #: cps/templates/admin.html:262
 #, fuzzy
 msgid "Update available"
-msgstr "Aktualisierung fehlgeschlagen:"
+msgstr "Aktualisierung bereit:"
 
 #: cps/templates/admin.html:263 cps/templates/layout.html:485
 #, fuzzy
 msgid "Update now"
-msgstr "Aktualisierungskanal"
+msgstr "Jetzt updaten"
 
 #: cps/templates/admin.html:265
 msgid "Current Version"
@@ -6879,13 +6879,17 @@ msgid ""
 "Upload your Kobo device's %(filename)s file to import every highlight and "
 "note you've made. Highlights for books that exist in this library will be "
 "added to your account; sideloaded books not in the library are skipped."
-msgstr ""
+msgstr "Upload %(filename)s Ihres Kobo-Readers um alle Highlights und"
+"Bemerkungen zu importieren. Highlight für Bücher, die in dieser Bibliothek sind,"
+"werden Ihrem Account hinzugefügt, sideloaded Bücher, die nicht in der Bibliothek sind,"
+"werden übersprungen."
 
 #: cps/templates/annotations_import.html:9
 msgid ""
 "The file is parsed in-memory and deleted after the import completes. It is "
 "never stored on the server."
-msgstr ""
+msgstr "Diese Datei wird nur im Arbeitsspeicher analysiert und nach dem Import gelöscht."
+"Sie wird nie auf dem Server gespeichert"
 
 #: cps/templates/annotations_import.html:15
 msgid "KoboReader.sqlite"
@@ -6894,19 +6898,19 @@ msgstr ""
 #: cps/templates/annotations_import.html:18
 #, fuzzy
 msgid "Import"
-msgstr "Wichtig:"
+msgstr "Import"
 
 #: cps/templates/annotations_import.html:23
 msgid "Import summary"
-msgstr ""
+msgstr "Zusammenfassung Import"
 
 #: cps/templates/annotations_import.html:25
 msgid "new highlights imported"
-msgstr ""
+msgstr "neue Highlights wurden importiert"
 
 #: cps/templates/annotations_import.html:26
 msgid "already imported (skipped)"
-msgstr ""
+msgstr "bereits importiert (übersprungen)"
 
 #: cps/templates/annotations_import.html:27
 #, fuzzy
@@ -6915,7 +6919,7 @@ msgstr "Bücher in dieser Bibliothek"
 
 #: cps/templates/annotations_import.html:28
 msgid "hidden on device (skipped)"
-msgstr ""
+msgstr "auf dem Gerät versteckt (übersprungen)"
 
 #: cps/templates/annotations_import.html:29
 msgid "total entries seen"
