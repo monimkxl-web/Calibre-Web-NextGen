@@ -27,7 +27,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to NextGen Server"),
-    version = "4.1.11",  -- Plugin version mirrors CWNG release tag; keep in lockstep with _meta.lua
+    version = "4.1.25",  -- Plugin version mirrors CWNG release tag; keep in lockstep with _meta.lua
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -596,73 +596,103 @@ function CWASync:getCurrentDocumentFile()
     return nil
 end
 
+-- Resolve the digest the server keys this book's progress on. Precedence lives
+-- in SyncLogic.resolveDocumentDigest: the bytes on disk win, KOReader's cached
+-- sidecar value is only a fallback. See the comment there for why (#991).
 function CWASync:getDocumentDigest(file_path)
-    local digest = nil
-    if not file_path and self.ui and self.ui.doc_settings and self.ui.doc_settings.readSetting then
-        digest = self.ui.doc_settings:readSetting("partial_md5_checksum")
-    elseif file_path then
-        local ok, DocSettings = pcall(require, "docsettings")
-        if ok and DocSettings then
-            local ok_open, doc_settings = pcall(DocSettings.open, DocSettings, file_path)
-            if ok_open and doc_settings and doc_settings.readSetting then
-                digest = doc_settings:readSetting("partial_md5_checksum")
-            end
-        end
-    end
-
-    if digest and digest ~= "" then
-        return digest
-    end
-
+    -- When called without a path we are on the open document, whose settings are
+    -- already loaded; with a path we have to open that document's sidecar.
+    local settings_path = file_path
     if not file_path then
         file_path = self:getCurrentDocumentFile()
     end
 
-    if util.partialMD5 and file_path then
-        local ok, result = pcall(util.partialMD5, file_path)
-        if ok and result and result ~= "" then
-            return result
+    local function computeFromFile()
+        if not file_path then
+            return nil
         end
-    end
 
-    if file_path then
+        if util.partialMD5 then
+            local ok, result = pcall(util.partialMD5, file_path)
+            if ok and result and result ~= "" then
+                return result
+            end
+        end
+
         local ok, result = pcall(function(path)
             local f = io.open(path, "rb")
             if not f then
                 return nil
             end
 
-            local step = 1024
-            local sample_size = 1024
-            local chunks = {}
-            for i = -1, 10 do
-                local position = bit.lshift(step, 2 * i)
-                local ok_seek = f:seek("set", position)
-                if not ok_seek then
-                    break
+            -- The handle is closed on every exit, not just the clean one. A
+            -- detached SD card makes seek/read throw mid-loop, and bulk library
+            -- pull runs this once per book, so a success-only close leaks one
+            -- descriptor per book until the device runs out.
+            local ok_hash, hashed = pcall(function()
+                local step = 1024
+                local sample_size = 1024
+                local chunks = {}
+                for i = -1, 10 do
+                    local position = bit.lshift(step, 2 * i)
+                    local ok_seek = f:seek("set", position)
+                    if not ok_seek then
+                        break
+                    end
+
+                    local sample = f:read(sample_size)
+                    if not sample or #sample == 0 then
+                        break
+                    end
+                    chunks[#chunks + 1] = sample
                 end
 
-                local sample = f:read(sample_size)
-                if not sample or #sample == 0 then
-                    break
-                end
-                chunks[#chunks + 1] = sample
-            end
-            f:close()
+                -- Hash whatever was sampled, including nothing. The server's
+                -- calculate_koreader_partial_md5 breaks out of this same loop
+                -- and returns md5("") for a zero-byte file rather than None
+                -- (cps/progress_syncing/checksums/koreader.py), so returning
+                -- nil here would drop us onto the stale sidecar and reproduce
+                -- #991 for exactly the file the server can still resolve.
+                return md5(table.concat(chunks))
+            end)
 
-            if #chunks == 0 then
-                return nil
-            end
+            pcall(f.close, f)
 
-            return md5(table.concat(chunks))
+            if ok_hash then
+                return hashed
+            end
+            return nil
         end, file_path)
 
         if ok and result and result ~= "" then
             return result
         end
+
+        return nil
     end
 
-    return nil
+    local function readCachedDigest()
+        if not settings_path then
+            if self.ui and self.ui.doc_settings and self.ui.doc_settings.readSetting then
+                return self.ui.doc_settings:readSetting("partial_md5_checksum")
+            end
+            return nil
+        end
+
+        local ok, DocSettings = pcall(require, "docsettings")
+        if not (ok and DocSettings) then
+            return nil
+        end
+
+        local ok_open, doc_settings = pcall(DocSettings.open, DocSettings, settings_path)
+        if ok_open and doc_settings and doc_settings.readSetting then
+            return doc_settings:readSetting("partial_md5_checksum")
+        end
+
+        return nil
+    end
+
+    return SyncLogic.resolveDocumentDigest(computeFromFile, readCachedDigest)
 end
 
 function CWASync:getLibraryBookPaths()
@@ -1456,6 +1486,30 @@ end
 -- KoboReader.sqlite (so stock Nickel shows them), and push device-side
 -- highlights up. Opt-in (sync_annotations) + Kobo-only (provider.available()).
 -- Verified end-to-end on real hardware per the manual checklist.
+-- The annotation_ids this device last pushed for the open document, kept in the
+-- book's own sidecar so it travels with the book and is scoped to it.
+--
+-- This is the fact only the device has: KOReader deletes a highlight outright,
+-- so without remembering what we had, "the user deleted it" and "we never had
+-- it" are indistinguishable — and the server guessing between them is what
+-- destroyed a second device's highlights (#920).
+--
+-- Losing it (fresh install, wiped sidecar) is safe by construction: an empty
+-- watermark yields no deletions, so highlights survive.
+local ANNOTATION_WATERMARK_KEY = "cwasync_pushed_annotation_ids"
+
+function CWASync:readAnnotationWatermark()
+    local doc_settings = self.ui and self.ui.doc_settings
+    if not (doc_settings and doc_settings.readSetting) then return {} end
+    return doc_settings:readSetting(ANNOTATION_WATERMARK_KEY) or {}
+end
+
+function CWASync:saveAnnotationWatermark(localList)
+    local doc_settings = self.ui and self.ui.doc_settings
+    if not (doc_settings and doc_settings.saveSetting) then return end
+    doc_settings:saveSetting(ANNOTATION_WATERMARK_KEY, SyncLogic.annotationIds(localList))
+end
+
 function CWASync:syncAnnotations(interactive)
     if not self.settings.sync_annotations then
         if interactive then
@@ -1512,8 +1566,15 @@ function CWASync:syncAnnotations(interactive)
                 end
             end
 
-            local localList = (provider.push_all_local or volume_id)
-                and provider.readAll(volume_id) or {}
+            -- Whether we can actually enumerate the device's annotations. When
+            -- we cannot, `localList` below is a placeholder, NOT an empty set —
+            -- reading it as "the user deleted everything" would destroy the
+            -- library (#920). The provider is picked before the pull and read
+            -- after it, so the reader can be torn down in between; only the read
+            -- itself can answer this, never a capability flag.
+            local plan = SyncLogic.planLocalContribution(
+                provider, volume_id, self:readAnnotationWatermark())
+            local localList = plan.list
             local diff = SyncLogic.diffAnnotations(localList, remote)
             if provider.push_all_local then
                 -- Phase 1 native KOReader provider: retries the complete local
@@ -1531,10 +1592,22 @@ function CWASync:syncAnnotations(interactive)
                 end
             end
 
-            if #diff.send_to_server > 0 then
+            -- Name the highlights the user deleted here, by diffing what we last
+            -- pushed against what is live now. The server deletes exactly what
+            -- it is told and infers nothing from an omission, so this is the
+            -- only thing that carries a device-side delete (#905) — and the
+            -- reason a second device can no longer wipe the first one's
+            -- highlights by simply opening the book (#920).
+            local deleted = plan.deletions
+            if #diff.send_to_server > 0 or #deleted > 0 then
                 client:push_annotations(self.settings.username, self.settings.password, digest,
-                    diff.send_to_server,
-                    function(ok2, _body2)
+                    diff.send_to_server, deleted,
+                    function(ok2, _body2, reason)
+                        -- Only once the server has it: a failed push must leave
+                        -- the deletion pending, not forget it.
+                        if ok2 and plan.may_save_watermark then
+                            self:saveAnnotationWatermark(localList)
+                        end
                         if interactive then
                             if ok2 then
                                 UIManager:show(InfoMessage:new{
@@ -1542,9 +1615,17 @@ function CWASync:syncAnnotations(interactive)
                                     timeout = 4,
                                 })
                             else
+                                -- Name the reason. On an e-reader, getting
+                                -- crash.log off the device is a chore, and a
+                                -- push that never reached the server leaves
+                                -- nothing in the server log to ask for either
+                                -- (#920) -- so the screen is the only place the
+                                -- user can read what went wrong.
                                 UIManager:show(InfoMessage:new{
-                                    text = T(_("Highlights synced: %1 to device. Server push failed."), applied),
-                                    timeout = 4,
+                                    text = reason
+                                        and T(_("Highlights synced: %1 to device. Server push failed: %2"), applied, reason)
+                                        or T(_("Highlights synced: %1 to device. Server push failed."), applied),
+                                    timeout = 6,
                                 })
                             end
                         end

@@ -46,9 +46,44 @@ def test_server_config_links_go_through_resource_url():
     src = _admin_src()
     assert "href={resourceUrl(href)}" in src, \
         "server-config card anchor must use href={resourceUrl(href)}"
-    # The raw, un-prefixed form must be gone — this is the exact #603 bug.
-    assert "href={href}" not in src, \
-        "raw href={href} on the settings card leaks the reverse-proxy prefix (#603)"
+    # A raw legacy <a href={href}> must stay gone — this is the exact #603 bug.
+    # Native SPA cards legitimately use Wouter <Link href={href}>; its Router
+    # base adds /app and the reverse-proxy prefix (#909).
+    assert not re.search(r"<a\b[^>]*href=\{href\}", src, re.S), \
+        "raw legacy <a href={href}> leaks the reverse-proxy prefix (#603)"
+    assert "<Link key={href} href={href}" in src, \
+        "native settings destinations must stay inside the SPA router"
+
+
+@pytest.mark.unit
+def test_no_server_setting_falls_through_to_classic_when_a_spa_route_exists():
+    """#909's real invariant, stated generically rather than pinned to one row.
+
+    A card may only be a Classic fall-through (no `spa: true`) when the SPA has
+    no native route for that path. #909 pinned this by asserting the literal
+    "Duplicate books" row; #1048 replaced that row (it pointed at /duplicates,
+    the exact destination the sidebar already offers, so the admin entry did
+    nothing new) with a deep link to the duplicate-detection *settings*, which
+    has no SPA page. Pinning the old literal would forbid that correct change,
+    so pin the rule instead: cross-check every Classic row against the SPA's own
+    route table.
+    """
+    src = _admin_src()
+    routes = (_FE / "lib" / "routes.ts").read_text()
+    spa_paths = set(re.findall(r":\s*'(/[^']*)'", routes))
+    assert "/duplicates" in spa_paths, "sanity: routes.ts should still own /duplicates"
+
+    block = re.search(r"const SERVER_SETTINGS[^=]*=\s*\[(.*?)\];", src, re.S)
+    assert block, "SERVER_SETTINGS array not found"
+    for entry in re.findall(r"\{[^{}]*href:[^{}]*\}", block.group(1)):
+        href = re.search(r"href:\s*'([^']+)'", entry).group(1)
+        path = href.split("#")[0].split("?")[0]
+        if "spa: true" in entry:
+            continue
+        assert path not in spa_paths, (
+            f"{path!r} has a native SPA route but this card falls through to "
+            f"Classic (#909). Mark it `spa: true` or point it somewhere else."
+        )
 
 
 @pytest.mark.unit

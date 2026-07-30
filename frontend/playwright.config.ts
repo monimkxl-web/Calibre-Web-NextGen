@@ -16,6 +16,7 @@ import { defineConfig, devices } from '@playwright/test';
  */
 
 const BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:8086';
+const SUBPATH_URL = process.env.E2E_SUBPATH_URL;
 const STORAGE = 'e2e/.auth/state.json';
 const isCI = !!process.env.CI;
 
@@ -61,16 +62,40 @@ export default defineConfig({
         storageState: STORAGE,
       },
       dependencies: ['setup'],
-      testIgnore: /subpath\.spec\.ts/,
+      // default-library-view mutates ACCOUNT state (the saved default view) and
+      // every project shares one seed login, so running it here in parallel with
+      // desktop makes each project clobber the other's writes — a race, not a
+      // defect. Desktop owns it until the harness can hand each project its own
+      // account; it passes standalone at 375px.
+      testIgnore: [/subpath\.spec\.ts/, /default-library-view\.spec\.ts/],
     },
 
-    // 4. Sub-path reverse proxy (opt-in: set E2E_SUBPATH_URL to the nginx rig).
+    // 4. iPad-class touch viewport — #863 was reported at this width, where
+    //    card actions are persistent because hover is unavailable.
+    {
+      name: 'ipad-touch',
+      testMatch: /book-card-actions\.spec\.ts/,
+      use: {
+        browserName: 'chromium',
+        viewport: { width: 1024, height: 1366 },
+        isMobile: true,
+        hasTouch: true,
+        storageState: STORAGE,
+      },
+      dependencies: ['setup'],
+    },
+
+    // 5. Sub-path reverse proxy (opt-in: set E2E_SUBPATH_URL to the nginx rig).
     //    Guards Class 1 subpath breakage (v4.1.1 reader 404, #571 white page).
-    ...(process.env.E2E_SUBPATH_URL
+    ...(SUBPATH_URL
       ? [{
           name: 'subpath',
           testMatch: /subpath\.spec\.ts/,
-          use: { ...devices['Desktop Chrome'], baseURL: process.env.E2E_SUBPATH_URL, storageState: STORAGE },
+          use: {
+            ...devices['Desktop Chrome'],
+            baseURL: `${SUBPATH_URL.replace(/\/$/, '')}/`,
+            storageState: STORAGE,
+          },
           dependencies: ['setup'],
         }]
       : []),

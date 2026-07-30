@@ -43,6 +43,7 @@ from .gdriveutils import is_gdrive_ready, gdrive_support
 from .render_template import render_title_template, get_sidebar_config
 from .services.worker import WorkerThread
 from .usermanagement import user_login_required
+from .ui_themes import config_theme_code
 from .cw_babel import get_available_translations, get_available_locale, get_user_locale_language
 from . import debug_info
 from .string_helper import strip_whitespaces
@@ -240,6 +241,12 @@ def trigger_hardcover_auto_fetch():
     show_text = {}
     
     try:
+        if not config.hardcover_sync_enabled():
+            show_text['text'] = _(
+                'Error: Hardcover sync is disabled. Enable it in Basic Configuration or with HARDCOVER_SYNC_ENABLED.'
+            )
+            return json.dumps(show_text), 400
+
         # Check if token is available
         token_available = bool(config.resolved_hardcover_token())
 
@@ -522,24 +529,18 @@ def update_thumbnails():
 
 def cwa_get_package_versions() -> tuple[str, str, str, str]:
     try:
-        with open("/app/CWA_RELEASE", "r") as f:
-            cwa_version = f.read()
-    except Exception:
-        cwa_version = "Unknown"
-
-    try:
         with open("/app/KEPUBIFY_RELEASE", "r") as f:
             kepubify_version = f.read()
     except Exception:
         kepubify_version = "Unknown"
 
     try:
-        with open("/CALIBRE_RELEASE", "r") as f:
+        with open("/app/CALIBRE_RELEASE", "r") as f:
             calibre_version = f.read()
     except Exception:
         calibre_version = "Unknown"
 
-    return cwa_version, kepubify_version, calibre_version
+    return constants.INSTALLED_VERSION, kepubify_version, calibre_version
 
 
 def cwa_get_update_indicator() -> tuple[bool, str]:
@@ -549,9 +550,9 @@ def cwa_get_update_indicator() -> tuple[bool, str]:
     renders — Docker users (the operator's deployment, plus everyone
     pulling ``ghcr.io/new-usemame/calibre-web-nextgen``) had no way to
     learn that a newer release existed from the admin UI.
-    ``s6-init/cwa-init`` (per PR #28) already writes the latest fork tag
-    to ``/app/CWA_STABLE_RELEASE`` at container boot; we just need to
-    surface it next to the installed version in the admin table.
+    ``cwa_update_available()`` resolves the latest published tag on
+    demand (cached; see ``cps/services/latest_release.py``); we surface
+    that comparison next to the installed version in the admin table.
     Returns ``(False, "")`` on any error so the page never fails to
     render because of a version-probe glitch.
     """
@@ -814,6 +815,9 @@ def table_get_default_lang():
 def edit_list_user(param):
     vals = request.form.to_dict(flat=False)
     all_user = ub.session.query(ub.User)
+    # #1009: users switched off -> on in this request, reconciled after the
+    # commit is confirmed. See the end of this function.
+    kobo_shelf_sync_users = []
     if not config.config_anonbrowse:
         all_user = all_user.filter(ub.User.role.op('&')(constants.ROLE_ANONYMOUS) != constants.ROLE_ANONYMOUS)
     # only one user is posted
@@ -846,7 +850,11 @@ def edit_list_user(param):
                 elif param == 'email':
                     user.email = check_email(vals['value'])
                 elif param == 'kobo_only_shelves_sync':
+                    old_state = user.kobo_only_shelves_sync
                     user.kobo_only_shelves_sync = int(vals['value'] == 'true')
+                    if kobo_sync_status.needs_shelf_reconciliation(old_state,
+                                                                   user.kobo_only_shelves_sync):
+                        kobo_shelf_sync_users.append(user.id)
                 elif param == 'opds_only_shelves_sync':
                     user.opds_only_shelves_sync = int(vals['value'] == 'true')
                 elif param == 'kindle_mail':
@@ -912,8 +920,26 @@ def edit_list_user(param):
                     return _("Parameter not found"), 400
         except Exception as ex:
             log.error_or_exception(ex)
+            # Drop the half-applied edits with the request. ub.session is not a
+            # request-scoped session and nothing rolls it back on teardown, so a
+            # dirty user left here is flushed by the next commit anywhere in the
+            # process — a change the admin was told (400) had failed.
+            ub.session.rollback()
             return str(ex), 400
-    ub.session_commit()
+    # Not ub.session_commit(): it swallows OperationalError/InvalidRequestError,
+    # rolls back and returns "" either way, so the caller cannot tell a saved
+    # setting from a lost one. The admin gets told, and — #1009 — the shelf
+    # reconciliation below only runs against settings that actually landed.
+    try:
+        ub.session.commit()
+    except Exception as ex:
+        ub.session.rollback()
+        log.error_or_exception(ex)
+        # Existing, already-translated msgid — app.db is the settings DB this
+        # endpoint writes, and a failed commit here means exactly that.
+        return _("Settings DB is not Writeable"), 400
+    for user_id in kobo_shelf_sync_users:
+        kobo_sync_status.reconcile_shelves_safely(user_id)
     return ""
 
 
@@ -2380,6 +2406,10 @@ def ldap_import_create_user(user, user_data):
     content.denied_tags = config.config_denied_tags
     content.allowed_column_value = config.config_allowed_column_value
     content.denied_column_value = config.config_denied_column_value
+    # Seed the instance default theme (Admin -> Theme) like every other create
+    # path. Without this the column default (dark) silently wins over whatever
+    # the admin configured.
+    content.theme = config_theme_code(config.config_theme)
     ub.session.add(content)
     try:
         ub.session.commit()
@@ -2547,6 +2577,8 @@ def _db_configuration_update_helper():
 def _configuration_update_helper():
     reboot_required = False
     to_save = request.form.to_dict()
+    prev_hardcover_sync = config.hardcover_sync_enabled()
+    prev_hardcover_token_available = bool(config.resolved_hardcover_token())
     try:
         reboot_required |= _config_string(to_save, "config_trustedhosts")
         reboot_required |= _config_string(to_save, "config_keyfile")
@@ -2586,8 +2618,6 @@ def _configuration_update_helper():
         # auto-enable only fires on the off→on transition.
         if not prev_kobo_sync and bool(config.config_kobo_sync):
             config.config_kobo_cover_padding_enabled = 1
-
-        _config_checkbox_int(to_save, "config_hardcover_sync")
 
         if "config_upload_formats" in to_save:
             to_save["config_upload_formats"] = ','.join(
@@ -2630,7 +2660,11 @@ def _configuration_update_helper():
                                                config.config_use_goodreads)
 
         # Hardcover configuration
-        _config_checkbox(to_save, "config_hardcover_sync")
+        # A deployment-managed override disables the checkbox in HTML, so it
+        # submits no value. Preserve the stored fallback rather than silently
+        # clearing it on an unrelated Basic Configuration save.
+        if config.hardcover_sync_source() == "database":
+            _config_checkbox(to_save, "config_hardcover_sync")
         _config_checkbox(to_save, "config_hardcover_annotations_sync")
         _config_string(to_save, "config_hardcover_token")
 
@@ -2729,6 +2763,13 @@ def _configuration_update_helper():
         _configuration_result(_("Oops! Database Error: %(error)s.", error=e.orig))
 
     config.save()
+    # Keep the retired cwa.db auto-fetch flag synchronized solely for safe
+    # rollback. Runtime consumers use ConfigSQL.hardcover_sync_enabled().
+    effective_hardcover_sync, _ = schedule.reconcile_hardcover_configuration()
+    hardcover_token_available = bool(config.resolved_hardcover_token())
+    if (effective_hardcover_sync != prev_hardcover_sync
+            or hardcover_token_available != prev_hardcover_token_available):
+        schedule.refresh_hardcover_auto_fetch()
     apply_https_runtime_config()
     if reboot_required:
         web_server.stop(True)
@@ -2790,9 +2831,10 @@ def _handle_new_user(to_save, content, languages, translations, kobo_support):
         content.sidebar_view |= constants.DETAIL_RANDOM
 
     content.role = constants.selected_roles(to_save)
-    # Force dark theme (caliBlur = 1) for new users
+    # Seed the account with the instance default theme (Admin -> Theme). The
+    # account owns its theme from here on, via Account -> Theme in the New UI.
     try:
-        content.theme = 1
+        content.theme = config_theme_code(config.config_theme)
     except Exception:
         pass
     try:
@@ -2905,10 +2947,9 @@ def _handle_edit_user(to_save, content, languages, translations, kobo_support):
 
     old_state = content.kobo_only_shelves_sync
     content.kobo_only_shelves_sync = int(to_save.get("kobo_only_shelves_sync") == "on") or 0
-    # 1 -> 0: nothing has to be done
-    # 0 -> 1: all synced books have to be added to archived books, + currently synced shelfs
-    # which don't have to be synced have to be removed (added to Shelf archive)
-    if old_state == 0 and content.kobo_only_shelves_sync == 1:
+    if kobo_sync_status.needs_shelf_reconciliation(old_state, content.kobo_only_shelves_sync):
+        # Before the commit here: a failed save rolls the tombstones back with
+        # the setting, so the two cannot disagree.
         kobo_sync_status.update_on_sync_shelfs(content.id)
     content.opds_only_shelves_sync = int(to_save.get("opds_only_shelves_sync") == "on") or 0
     # Auto-send and metadata fetch settings

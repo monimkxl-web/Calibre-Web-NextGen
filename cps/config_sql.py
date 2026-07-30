@@ -6,6 +6,7 @@
 # See CONTRIBUTORS for full list of authors.
 
 import os
+import stat
 import sys
 import json
 
@@ -90,20 +91,25 @@ class _Settings(_Base):
     config_uploading = Column(SmallInteger, default=1)
     config_anonbrowse = Column(SmallInteger, default=0)
     config_public_reg = Column(SmallInteger, default=0)
-    # Per-user hide-books feature flag (fork #319). Off by default —
-    # admin opts the server in via /admin/config. When False the hide
+    # Per-user hide-books feature flag (fork #319). Enabled for new instances,
+    # with the existing admin control retained as an instance-level kill switch.
+    # Existing stored choices are preserved on upgrade. When False the hide
     # button is suppressed on the book detail page for everyone; the
     # unhide button + /me Hidden Books recovery link remain available
     # so users with already-hidden books (from a prior enabled
     # window) can still recover them.
-    config_user_hide_enabled = Column(Boolean, default=False)
+    config_user_hide_enabled = Column(Boolean, default=True)
     config_remote_login = Column(Boolean, default=False)
     config_use_https = Column(Boolean, default=False)
     config_kobo_sync = Column(Boolean, default=False)
     config_kobo_sync_magic_shelves = Column(Boolean, default=False)
 
-    # Sync read progress to Hardcover - should this be renamed?
-    config_hardcover_sync = Column(Boolean, default=False) 
+    # Canonical server-wide Hardcover enable flag. Before fork #900,
+    # auto-fetch had a second flag in cwa.db; the migration marker makes the
+    # one-time OR reconciliation idempotent while the legacy column remains a
+    # write-only rollback mirror.
+    config_hardcover_sync = Column(Boolean, default=False)
+    config_hardcover_sync_migrated = Column(Boolean, default=False)
     # Sync annotations to Hardcover
     config_hardcover_annotations_sync = Column(Boolean, default=False)
 
@@ -132,6 +138,7 @@ class _Settings(_Base):
     config_goodreads_api_key = Column(String)
     config_hardcover_token = Column(String)
     config_google_books_api_key = Column(String)
+    config_comicvine_api_key = Column(String)
     
     config_register_email = Column(Boolean, default=False)
     config_login_type = Column(Integer, default=0)
@@ -221,6 +228,12 @@ class _Settings(_Base):
         return self.__class__.__name__
 
 
+# A secret file holds one token on one line. 4 KiB is far more than any
+# provider token needs and small enough that reading it can never be the
+# reason a request is slow.
+_SECRET_FILE_MAX_BYTES = 4096
+
+
 # Class holds all application specific settings in calibre-web automated
 def _read_secret_file(path):
     """Read a docker-secrets-style token file (fork #743).
@@ -228,14 +241,42 @@ def _read_secret_file(path):
     Returns the stripped first line, or "" when the variable is unset, the
     file is missing, or it is unreadable — a broken secret mount must
     degrade to "no token", never crash config loading.
+
+    Resolvers call this on request paths (``/metadata/keys`` is reachable by
+    any logged-in user), and this app runs gevent **without** monkey-patching,
+    so one blocking syscall here freezes the whole process rather than a single
+    greenlet. A plain ``open()`` + unbounded ``readline()`` is not safe for
+    that: opening a FIFO with no writer blocks forever, and reading
+    ``/dev/zero`` never finds a newline, so it grows until the worker dies.
+    ``except OSError`` catches neither — both succeed. So:
+
+    * open with ``O_NONBLOCK``, which makes opening a FIFO fail instead of hang,
+    * ``fstat`` the descriptor we actually hold and require a regular file,
+      which rejects devices and FIFOs without a path-swap window between the
+      check and the open,
+    * bound the read.
     """
     if not path:
         return ""
+    fd = None
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return fh.readline().strip()
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            log.warning(
+                "Ignoring secret file %s: not a regular file. A secret file "
+                "must be a plain file containing the token on one line.", path
+            )
+            return ""
+        data = os.read(fd, _SECRET_FILE_MAX_BYTES)
     except OSError:
         return ""
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return data.decode("utf-8", "replace").split("\n", 1)[0].strip()
 
 
 class ConfigSQL(object):
@@ -411,6 +452,30 @@ class ConfigSQL(object):
                 storage[k] = v
         return storage
 
+    @staticmethod
+    def _normalize_hardcover_token(raw):
+        if not isinstance(raw, str):
+            return ""
+        return raw.replace("Bearer ", "", 1).strip()
+
+    def _resolved_hardcover_token_and_source(self):
+        """Resolve value and diagnostic source through one precedence path."""
+        candidates = (
+            ("database", getattr(self, "config_hardcover_token", None)),
+            ("HARDCOVER_TOKEN", os.environ.get("HARDCOVER_TOKEN")),
+        )
+        for source, raw in candidates:
+            token = self._normalize_hardcover_token(raw)
+            if token:
+                return token, source
+
+        token = self._normalize_hardcover_token(
+            _read_secret_file(os.environ.get("HARDCOVER_TOKEN_FILE"))
+        )
+        if token:
+            return token, "HARDCOVER_TOKEN_FILE"
+        return "", None
+
     def resolved_hardcover_token(self):
         """Global Hardcover token: the admin-configured value, else the
         HARDCOVER_TOKEN environment variable, else the file named by
@@ -430,13 +495,11 @@ class ConfigSQL(object):
         # (and other unloaded/CLI contexts) the wrapper is not loaded, so a
         # raw column access raises AttributeError and aborts the whole fetch —
         # fork #819. The env/file fallbacks must still resolve.
-        raw = (
-            getattr(self, "config_hardcover_token", None)
-            or os.environ.get("HARDCOVER_TOKEN")
-            or _read_secret_file(os.environ.get("HARDCOVER_TOKEN_FILE"))
-            or ""
-        )
-        return raw.replace("Bearer ", "").strip()
+        return self._resolved_hardcover_token_and_source()[0]
+
+    def hardcover_token_source(self):
+        """Return the active global token source without exposing its value."""
+        return self._resolved_hardcover_token_and_source()[1]
 
     def hardcover_token_from_env(self):
         """True when the active global token comes from the environment —
@@ -444,12 +507,84 @@ class ConfigSQL(object):
         works (fork #743)."""
         # getattr default so an unloaded wrapper (ingest subprocess) cannot
         # raise here either — fork #819.
-        if (getattr(self, "config_hardcover_token", None) or "").strip():
+        return self.hardcover_token_source() in {
+            "HARDCOVER_TOKEN", "HARDCOVER_TOKEN_FILE"
+        }
+
+    def _hardcover_sync_env_override(self):
+        raw = os.environ.get("HARDCOVER_SYNC_ENABLED")
+        if raw is None or not raw.strip():
+            return None
+        normalized = raw.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
             return False
-        return bool(
-            (os.environ.get("HARDCOVER_TOKEN") or "").strip()
-            or _read_secret_file(os.environ.get("HARDCOVER_TOKEN_FILE"))
-        )
+        if not self.__dict__.get("_hardcover_sync_env_warning_logged", False):
+            log.warning(
+                "Ignoring invalid HARDCOVER_SYNC_ENABLED value; expected "
+                "true/false, 1/0, yes/no, or on/off"
+            )
+            self.__dict__["_hardcover_sync_env_warning_logged"] = True
+        return None
+
+    def hardcover_sync_enabled(self):
+        """Resolve the single server-wide Hardcover enable switch.
+
+        HARDCOVER_SYNC_ENABLED is a runtime override and is deliberately not
+        persisted. The app.db value remains the canonical stored setting.
+        """
+        override = self._hardcover_sync_env_override()
+        if override is not None:
+            return override
+        return bool(getattr(self, "config_hardcover_sync", False))
+
+    def hardcover_sync_source(self):
+        """Return the effective enable source without returning any secret."""
+        if self._hardcover_sync_env_override() is not None:
+            return "HARDCOVER_SYNC_ENABLED"
+        return "database"
+
+    def reconcile_hardcover_sync(self, legacy_auto_fetch_enabled=False):
+        """One-time, preservation-first merge of the former two flags.
+
+        Either old flag being true keeps Hardcover enabled. Once the marker
+        is saved, the legacy CWA value is never imported again; callers may
+        mirror the returned effective value back to cwa.db for rollback.
+        """
+        if not bool(getattr(self, "config_hardcover_sync_migrated", False)):
+            self.config_hardcover_sync = bool(
+                getattr(self, "config_hardcover_sync", False)
+                or legacy_auto_fetch_enabled
+            )
+            self.config_hardcover_sync_migrated = True
+            self.save()
+        return self.hardcover_sync_enabled()
+
+    def resolved_comicvine_api_key(self):
+        """The install's OWN ComicVine API key, or "" when none is set.
+
+        Precedence: the admin-configured value, else COMICVINE_API_KEY, else
+        the file named by COMICVINE_API_KEY_FILE (docker-secrets style) — the
+        same three sources Hardcover accepts, resolved per call so container
+        level rotation keeps working and a form save never persists an env
+        value into the DB.
+
+        Deliberately returns "" rather than the shared key the provider ships
+        with: this is the "has an own key" question, which is what the Keys
+        panel badge reports. The provider falls back to its shared key on its
+        own, so an empty answer here means "using the shared quota", never
+        "ComicVine is broken" — fork #1242, credit @tomaioo.
+        """
+        # getattr with a default for the same reason the Hardcover resolver
+        # uses one: in an unloaded/CLI context (ingest subprocess) the wrapper
+        # has no mapped column attribute yet, and the env/file fallbacks must
+        # still resolve instead of raising — fork #819.
+        for raw in (getattr(self, "config_comicvine_api_key", None),
+                    os.environ.get("COMICVINE_API_KEY")):
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        return _read_secret_file(os.environ.get("COMICVINE_API_KEY_FILE"))
 
     def load(self):
         """Load all configuration values from the underlying storage."""

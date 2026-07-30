@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useId, cloneElement, isValidElement, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useLocation } from 'wouter';
-import { ChevronLeft, Save, Trash2, RefreshCw, Image as ImageIcon, Upload as UploadIcon, ExternalLink, Sparkles, Search, Plus, X, MoreHorizontal, Star } from 'lucide-react';
+import { ChevronLeft, Save, Trash2, RefreshCw, Image as ImageIcon, Upload as UploadIcon, ExternalLink, Sparkles, Search, Plus, X, MoreHorizontal } from 'lucide-react';
 import {
   useBookMetadata, useUpdateMetadata, useBook, useMe, useDeleteFormat, useConvertFormat,
   useSetCover, useMetadataSearch, useMetadataProviders, useSetMetadataProviderActive, useAddFormat,
@@ -11,7 +11,8 @@ import { MetadataTypeahead } from '../components/MetadataTypeahead';
 import { Spinner, SpinnerCentered } from '../components/Spinner';
 import { EmptyState } from '../components/EmptyState';
 import { StarRating } from '../components/StarRating';
-import type { MetadataUpdate, MetaResult } from '../lib/api';
+import type { MetadataUpdate, MetaResult, EditableCustomColumn } from '../lib/api';
+import { formatAuthors } from '../lib/authors';
 import { ApiError, resourceUrl } from '../lib/api';
 import { useT } from '../lib/i18n';
 import styles from './EditBook.module.css';
@@ -30,11 +31,18 @@ interface FormState {
   comments: string;
   pubdate: string;
   identifiers: Ident[];
+  /** Custom-column values keyed by their server key ('custom_column_7'). Held
+   *  as strings throughout, because that is the wire format in both directions
+   *  — see EditableCustomColumn.value. */
+  custom: Record<string, string>;
 }
 
 function RatingSelector({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   const t = useT();
   const rating = Number(value) || 0;
+  // Half stars are hard to read at a glance, so the slider carries the value as
+  // both its accessible text and a hover tooltip.
+  const valueText = rating ? t('Rated {rating} out of 5', { rating }) : t('Not rated');
   const setRating = (next: number) => onChange(next > 0 ? String(Math.max(0.5, Math.min(5, next))) : '');
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     let next: number | null = null;
@@ -52,11 +60,12 @@ function RatingSelector({ value, onChange }: { value: string; onChange: (value: 
     <div className={styles.ratingControl}>
       <div className={styles.ratingStars} role="slider" tabIndex={0}
         aria-label={t('Rating')} aria-valuemin={0} aria-valuemax={5} aria-valuenow={rating}
-        aria-valuetext={rating ? t('Rated {rating} out of 5', { rating }) : t('Not rated')}
+        aria-valuetext={valueText} title={valueText}
         onKeyDown={onKeyDown} onClick={choose}>
-        {rating ? <StarRating rating={rating * 2} size={26} /> : Array.from({ length: 5 }, (_, i) => (
-          <Star key={i} size={26} aria-hidden="true" focusable={false} />
-        ))}
+        {/* One renderer for both states. Hand-rolling the empty track here gave
+            it a different width to <StarRating>'s (no inter-star gap), so the
+            whole row re-flowed by 8px the moment a book was rated (#1064). */}
+        <StarRating rating={rating * 2} size={26} decorative />
       </div>
       <button type="button" className={styles.clearRating} onClick={() => onChange('')} disabled={!rating}>
         {t('Clear rating')}
@@ -71,7 +80,7 @@ function RatingSelector({ value, onChange }: { value: string; onChange: (value: 
 type ApplyKey = 'title' | 'authors' | 'series' | 'tags' | 'publisher' | 'rating' | 'description' | 'identifiers' | 'cover';
 const APPLY_FIELDS: { key: ApplyKey; label: string; has: (r: MetaResult) => boolean; preview: (r: MetaResult) => string }[] = [
   { key: 'title', label: 'Title', has: (r) => !!r.title, preview: (r) => r.title },
-  { key: 'authors', label: 'Authors', has: (r) => !!r.authors?.length, preview: (r) => (r.authors || []).join(', ') },
+  { key: 'authors', label: 'Authors', has: (r) => !!r.authors?.length, preview: (r) => formatAuthors(r.authors) },
   { key: 'series', label: 'Series', has: (r) => !!r.series, preview: (r) => `${r.series}${r.series_index ? ` #${r.series_index}` : ''}` },
   { key: 'tags', label: 'Tags', has: (r) => !!r.tags?.length, preview: (r) => (r.tags || []).join(', ') },
   { key: 'publisher', label: 'Publisher', has: (r) => !!r.publisher, preview: (r) => r.publisher || '' },
@@ -108,6 +117,7 @@ export function EditBook({ id }: { id: string }) {
       comments: meta.comments,
       pubdate: meta.pubdate || '',
       identifiers: (meta.identifiers || []).map((i) => ({ type: i.type, val: i.val })),
+      custom: Object.fromEntries((meta.custom_columns || []).map((c) => [c.key, c.value])),
     });
   }, [meta]);
 
@@ -125,6 +135,10 @@ export function EditBook({ id }: { id: string }) {
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     setForm((f) => (f ? { ...f, [key]: value } : f));
 
+  // Definitions come from the server, not from the form: `form.custom` only
+  // carries values, and the datatype decides which control to render.
+  const customColumns = meta?.custom_columns ?? [];
+
   // Apply only the user-selected fields of an online result into the form. Cover
   // is applied as a side effect (it isn't a form field). Identifiers merge by
   // type (result overrides same-type rows, keeps the rest).
@@ -133,7 +147,7 @@ export function EditBook({ id }: { id: string }) {
       if (!f) return f;
       const next = { ...f };
       if (sel.has('title') && r.title) next.title = r.title;
-      if (sel.has('authors') && r.authors?.length) next.authors = r.authors.join(' & ');
+      if (sel.has('authors') && r.authors?.length) next.authors = formatAuthors(r.authors);
       if (sel.has('tags') && r.tags?.length) next.tags = r.tags.join(', ');
       if (sel.has('publisher') && r.publisher) next.publishers = r.publisher;
       if (sel.has('series') && r.series) {
@@ -163,6 +177,8 @@ export function EditBook({ id }: { id: string }) {
 
   const setIdent = (i: number, patch: Partial<Ident>) =>
     setForm((f) => (f ? { ...f, identifiers: f.identifiers.map((row, j) => (j === i ? { ...row, ...patch } : row)) } : f));
+  const setCustom = (key: string, value: string) =>
+    setForm((f) => (f ? { ...f, custom: { ...f.custom, [key]: value } } : f));
   const addIdent = () => setForm((f) => (f ? { ...f, identifiers: [...f.identifiers, { type: '', val: '' }] } : f));
   const removeIdent = (i: number) => setForm((f) => (f ? { ...f, identifiers: f.identifiers.filter((_, j) => j !== i) } : f));
 
@@ -185,6 +201,10 @@ export function EditBook({ id }: { id: string }) {
       identifiers: form.identifiers
         .map((i) => ({ type: i.type.trim().toLowerCase(), val: i.val.trim() }))
         .filter((i) => i.type && i.val),
+      // Custom columns go up flat under their own keys. Only columns the server
+      // told us about are in `form.custom`, so this can't invent a key; an empty
+      // string clears the value, which is what the classic editor does too.
+      ...form.custom,
     };
     update.mutate(payload, {
       onSuccess: (data) => {
@@ -254,7 +274,7 @@ export function EditBook({ id }: { id: string }) {
               value={form.languages} onChange={(v) => set('languages', v)}
               aria-label={t('Languages (comma separated)')} />
           </Field>
-          <Field label={t('Rating')} error={fieldErrors.rating} grow={false}>
+          <Field label={t('Rating')} error={fieldErrors.rating} grow={false} composite>
             <RatingSelector value={form.rating} onChange={(value) => set('rating', value)} />
           </Field>
         </div>
@@ -288,6 +308,23 @@ export function EditBook({ id }: { id: string }) {
           </button>
           <span className={styles.hint}>{t('Each type (isbn, amazon, google, doi…) may appear once.')}</span>
         </div>
+
+        {/* Custom columns — the library's own fields (#pages, #status, …). The
+            new UI displayed these from v4.1.11 but had no way to change one, so
+            setting a page count meant going back to the classic view (#997). */}
+        {customColumns.length > 0 && (
+          <div className={styles.customSection}>
+            <h2 className={styles.customHeading}>{t('Custom columns')}</h2>
+            <div className={styles.customGrid}>
+              {customColumns.map((column) => (
+                <CustomColumnField key={column.key} column={column}
+                  value={form.custom[column.key] ?? ''}
+                  error={fieldErrors[column.key]}
+                  onChange={(v) => setCustom(column.key, v)} />
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className={styles.actions}>
           <Button type="submit" disabled={update.isPending}>
@@ -484,7 +521,7 @@ function ResultRow({ r, onApply, onEditions }:
         {r.cover && <img src={r.cover} alt="" className={styles.metaCover} loading="lazy" />}
         <div className={styles.metaInfo}>
           <span className={styles.metaTitle}>{r.title}</span>
-          <span className={styles.metaAuthors}>{(r.authors || []).join(', ')}</span>
+          <span className={styles.metaAuthors}>{formatAuthors(r.authors)}</span>
           {editionMeta && <span className={styles.metaEdition}>{editionMeta}</span>}
           {r.source?.id && <span className={styles.metaSource}>{r.source.id}</span>}
         </div>
@@ -575,7 +612,7 @@ function ResultDetails({ r, onClose }: { r: MetaResult; onClose: () => void }) {
 
   const idents = Object.entries(r.identifiers || {}).filter(([, v]) => v !== '' && v != null);
   const rows = [
-    { label: t('Authors'), value: (r.authors || []).join(', ') },
+    { label: t('Authors'), value: formatAuthors(r.authors) },
     { label: t('Series'), value: r.series ? `${r.series}${r.series_index ? ` #${r.series_index}` : ''}` : '' },
     { label: t('Format'), value: r.format || '' },
     { label: t('Publisher'), value: r.publisher || '' },
@@ -649,6 +686,11 @@ function CoverManager({ id }: { id: string }) {
     });
   };
 
+  // setCover.data is the response to the most recent successful replacement,
+  // which carries a ?t=<ts> cache-buster. Falls back to the book's stable URL
+  // before any upload has happened, so a normal page load stays cacheable.
+  const previewUrl = setCover.data?.cover_url ?? book?.cover_url;
+
   const onUrl = () => {
     if (!url.trim()) return;
     setMsg(null);
@@ -661,8 +703,14 @@ function CoverManager({ id }: { id: string }) {
   return (
     <section className={styles.coverSection}>
       <div className={styles.coverPreview}>
-        {book?.cover_url
-          ? <img src={resourceUrl(book.cover_url)} alt={t('Current cover')} className={styles.coverImg} />
+        {/* Prefer the URL the upload returned. The cover lives at a stable
+            path (/cover/<id>/og), so after a replacement the refetched book
+            hands back a byte-identical src — React re-renders, the browser
+            serves its cached copy, and the upload looks like it did nothing
+            (#989, reported by @chloeroform). The API already answers with a
+            cache-busted URL for exactly this; it was simply being discarded. */}
+        {previewUrl
+          ? <img src={resourceUrl(previewUrl)} alt={t('Current cover')} className={styles.coverImg} />
           : <div className={styles.coverPlaceholder}><ImageIcon size={28} /></div>}
       </div>
       <div className={styles.coverControls}>
@@ -703,9 +751,19 @@ function FormatsManager({ id }: { id: string }) {
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const formats = book?.formats.map((f) => f.format) ?? [];
+  const convertOptions = book?.convert_options;
+  // Sources/targets come from the server as lowercase; display them uppercased
+  // to match the legacy edit page and the format list.
+  const sources = (convertOptions?.sources.length ? convertOptions.sources : formats.map((f) => f.toLowerCase()));
+  const targets = convertOptions?.targets ?? [];
   if (!book) return null;
   const canDelete = !!me?.role?.delete_books;
   const canUpload = !!me?.role?.upload;
+
+  // Keep the selected source/target normalized to lowercase option values.
+  const selectedFrom = (from || sources[0] || '').toLowerCase();
+  const availableTargets = targets.filter((t) => t.toLowerCase() !== selectedFrom);
+  const selectedTo = (to || '').toLowerCase();
 
   const onAddFormat = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -721,8 +779,11 @@ function FormatsManager({ id }: { id: string }) {
   const onConvert = (e: React.FormEvent) => {
     e.preventDefault();
     setMsg(null);
+    const src = selectedFrom;
+    const dst = selectedTo;
+    if (!src || !dst || src === dst) return;
     convertFormat.mutate(
-      { from: from || formats[0], to: to.trim().toUpperCase() },
+      { from: src.toUpperCase(), to: dst.toUpperCase() },
       {
         onSuccess: (r) => { setMsg({ ok: true, text: r.message }); setTo(''); },
         onError: (err) => setMsg({ ok: false, text: err instanceof ApiError ? err.message : t('Convert failed.') }),
@@ -754,20 +815,24 @@ function FormatsManager({ id }: { id: string }) {
         ))}
       </ul>
 
-      {formats.length > 0 && (
+      {sources.length > 0 && availableTargets.length > 0 && (
         <form className={styles.convertForm} onSubmit={onConvert}>
           <label className={styles.fieldNarrow}>
             <span className={styles.label}>{t('Convert from')}</span>
-            <select className={styles.inputNarrow} value={from || formats[0]} onChange={(e) => setFrom(e.target.value)}>
-              {formats.map((f) => <option key={f} value={f}>{f}</option>)}
+            <select className={styles.inputNarrow} value={selectedFrom} onChange={(e) => setFrom(e.target.value)}>
+              {sources.map((f) => <option key={f} value={f.toLowerCase()}>{f.toUpperCase()}</option>)}
             </select>
           </label>
+          <span className={styles.convertToLabel} aria-hidden="true">{t('to')}</span>
           <label className={styles.fieldNarrow}>
-            <span className={styles.label}>{t('to')}</span>
-            <input className={styles.inputNarrow} value={to} onChange={(e) => setTo(e.target.value)}
-              aria-label={t('Convert to format')} placeholder={t('e.g. MOBI')} />
+            <span className={styles.label}>{t('Convert to')}</span>
+            <select className={styles.inputNarrow} value={selectedTo} onChange={(e) => setTo(e.target.value)}
+              aria-label={t('Convert to format')}>
+              <option value="" disabled>{t('Select format')}</option>
+              {availableTargets.map((f) => <option key={f} value={f.toLowerCase()}>{f.toUpperCase()}</option>)}
+            </select>
           </label>
-          <Button type="submit" variant="ghost" disabled={convertFormat.isPending || !to.trim()}>
+          <Button type="submit" variant="ghost" disabled={convertFormat.isPending || !selectedTo}>
             <RefreshCw size={15} /> {t('Convert')}
           </Button>
         </form>
@@ -784,9 +849,98 @@ function FormatsManager({ id }: { id: string }) {
   );
 }
 
-function Field({ label, error, grow = true, children }:
-  { label: string; error?: string; grow?: boolean; children: React.ReactNode }) {
+/** One custom column, rendered as the control its calibre datatype calls for —
+ *  the same set the classic editor offers. Every value is carried as the string
+ *  the server parses back (see EditableCustomColumn.value), so this only picks
+ *  the widget; it never reformats what it is handed. Composite and series
+ *  columns never arrive here — calibre can't edit those and the server drops
+ *  them (db.cc_exceptions). */
+function CustomColumnField({ column, value, error, onChange }:
+  { column: EditableCustomColumn; value: string; error?: string; onChange: (v: string) => void }) {
+  const t = useT();
+  const label = column.name || column.label;
+
+  if (column.datatype === 'bool' && !column.is_multiple) {
+    return (
+      <Field label={label} error={error} grow={false}>
+        <select className={styles.select} value={value} onChange={(e) => onChange(e.target.value)}>
+          <option value="">{t('Not set')}</option>
+          <option value="True">{t('Yes')}</option>
+          <option value="False">{t('No')}</option>
+        </select>
+      </Field>
+    );
+  }
+
+  // is_multiple is checked before datatype for the single-value widgets below:
+  // calibre accepts --is-multiple on an enumeration, and rendering that as a
+  // one-of select would delete every other stored value the moment you picked
+  // one. Multi-value columns fall through to the comma-separated text input.
+  if (column.datatype === 'enumeration' && !column.is_multiple) {
+    return (
+      <Field label={label} error={error}>
+        <select className={styles.select} value={value} onChange={(e) => onChange(e.target.value)}>
+          <option value="">{t('Not set')}</option>
+          {/* A value already stored but no longer in the column's allowed list
+              would otherwise vanish from the select and get silently cleared on
+              the next save, so keep it as an option. */}
+          {[...new Set([...(column.enum_values || []), ...(value ? [value] : [])])].map((opt) => (
+            <option key={opt} value={opt}>{opt}</option>
+          ))}
+        </select>
+      </Field>
+    );
+  }
+
+  if (column.datatype === 'rating' && !column.is_multiple) {
+    return (
+      <Field label={label} error={error} grow={false} composite>
+        <RatingSelector value={value} onChange={onChange} />
+      </Field>
+    );
+  }
+
+  if (column.datatype === 'comments' && !column.is_multiple) {
+    return (
+      <Field label={label} error={error}>
+        <textarea className={styles.textarea} rows={4} value={value}
+          onChange={(e) => onChange(e.target.value)} />
+      </Field>
+    );
+  }
+
+  if (column.datatype === 'datetime' && !column.is_multiple) {
+    return (
+      <Field label={label} error={error} grow={false}>
+        <input className={styles.inputNarrow} type="date" value={value}
+          onChange={(e) => onChange(e.target.value)} />
+      </Field>
+    );
+  }
+
+  if ((column.datatype === 'int' || column.datatype === 'float') && !column.is_multiple) {
+    return (
+      <Field label={label} error={error} grow={false}>
+        <input className={styles.inputNarrow} type="number"
+          step={column.datatype === 'int' ? '1' : '0.01'} value={value}
+          onChange={(e) => onChange(e.target.value)} />
+      </Field>
+    );
+  }
+
+  // text (and anything new calibre grows) — comma separated when the column
+  // holds several values, which is how the server splits it back apart.
+  return (
+    <Field label={column.is_multiple ? t('{field} (comma separated)', { field: label }) : label} error={error}>
+      <input className={styles.input} value={value} onChange={(e) => onChange(e.target.value)} />
+    </Field>
+  );
+}
+
+function Field({ label, error, grow = true, composite = false, children }:
+  { label: string; error?: string; grow?: boolean; composite?: boolean; children: React.ReactNode }) {
   const errId = useId();
+  const labelId = useId();
   // SC 3.3.1: associate the error with the field (aria-invalid + aria-describedby)
   // and announce it (role=alert), rather than leaving a disconnected red string.
   const child = error && isValidElement(children)
@@ -795,11 +949,24 @@ function Field({ label, error, grow = true, children }:
         'aria-describedby': errId,
       })
     : children;
-  return (
-    <label className={grow ? styles.field : styles.fieldNarrow}>
-      <span className={styles.label}>{label}</span>
+  const body = (
+    <>
+      <span className={styles.label} id={composite ? labelId : undefined}>{label}</span>
       {child}
       {error && <span className={styles.fieldError} id={errId} role="alert">{error}</span>}
-    </label>
+    </>
   );
+  const className = grow ? styles.field : styles.fieldNarrow;
+  // A <label> forwards every click inside it to its first labellable descendant.
+  // For a composite widget that owns its own controls that forwarding is
+  // destructive: clicking a star in the rating selector also synthesised a click
+  // on its "Clear rating" button, so the rating snapped straight back to 0 and
+  // the widget looked dead (#1061). Composite fields render as a labelled group
+  // instead — same visual, no implicit activation.
+  if (composite) {
+    return (
+      <div className={className} role="group" aria-labelledby={labelId}>{body}</div>
+    );
+  }
+  return <label className={className}>{body}</label>;
 }

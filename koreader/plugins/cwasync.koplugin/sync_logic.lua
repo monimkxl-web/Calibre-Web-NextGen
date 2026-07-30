@@ -6,6 +6,50 @@ function SyncLogic.isRemoteProgressFromThisDevice(body, device_model, device_id)
         and body.device_id == device_id
 end
 
+-- The digest the server matches a sync against is a partial MD5 of the book's
+-- *bytes* — the server computes the same 12 x 1 KiB sample in
+-- cps/progress_syncing/checksums/koreader.py. KOReader caches that value in the
+-- per-document sidecar as `partial_md5_checksum`, and the sidecar is keyed by
+-- file PATH, so it outlives the file at that path being replaced.
+--
+-- Trusting the cache therefore breaks sync permanently as soon as the server's
+-- copy of a book changes and the reader re-downloads over the old file: the
+-- device keeps reporting the digest of bytes it no longer holds, while the
+-- server only ever registers the digest of the bytes it actually served. The
+-- two can never meet, and re-downloading makes it worse rather than better --
+-- every download registers one more digest the device will never compute. That
+-- is #991, where the reporter re-downloaded over OPDS and kept getting
+-- "No book found for checksum".
+--
+-- So the bytes on disk are the authority. The cache is kept only as a fallback
+-- for when recomputing is impossible (file missing, unreadable, detached SD
+-- card): there a stale digest still beats no digest, because progress already
+-- stored under it can still round-trip.
+--
+-- Recomputing is not free: it is one open plus 12 seek/read pairs of 1 KiB per
+-- call, and bulk library pull does this once per book. That cost has not been
+-- measured on e-reader storage. It is accepted rather than optimised because
+-- there is no sound way to decide the cache is fresh -- KOReader rewrites the
+-- sidecar on ordinary progress saves without recomputing the digest, so neither
+-- the sidecar's mtime nor its presence tells you whether the file underneath it
+-- changed. Note the path this replaced was not free either: it opened and
+-- parsed each book's sidecar, and in bulk pull every book is followed by an
+-- HTTP round trip that dominates either cost.
+function SyncLogic.resolveDocumentDigest(computeFromFile, readCachedDigest)
+    local function call(source)
+        if type(source) ~= "function" then
+            return nil
+        end
+        local ok, digest = pcall(source)
+        if ok and type(digest) == "string" and digest ~= "" then
+            return digest
+        end
+        return nil
+    end
+
+    return call(computeFromFile) or call(readCachedDigest)
+end
+
 function SyncLogic.didBookProgressChange(previous, new_values)
     return previous.percent_finished ~= new_values.percent_finished
         or previous.last_page ~= new_values.last_page
@@ -46,6 +90,98 @@ end
 --   * in both, remote newer  -> apply_to_device (merged)
 --   * in both, local newer   -> send_to_server (merged)
 --   * in both, equal         -> converged, emitted to neither (no feedback loop)
+-- The annotation_ids in a portable list, sorted so the stored watermark is
+-- stable across syncs.
+function SyncLogic.annotationIds(list)
+    local ids = {}
+    for _, a in ipairs(list or {}) do
+        if a.annotation_id then table.insert(ids, a.annotation_id) end
+    end
+    table.sort(ids)
+    return ids
+end
+
+-- Which annotations the user deleted on this device, given `watermark` (the ids
+-- we last pushed) and `localList` (what is live now).
+--
+-- KOReader deletes a highlight outright, leaving no tombstone, so a deletion
+-- exists only as this difference. It has to be computed HERE rather than
+-- inferred by the server from an omission: a device whose user deleted every
+-- highlight and a device that never had them push the identical empty set, and
+-- the server has no way to tell those apart — it guessed, and destroyed a
+-- second device's highlights permanently (#920). Only the device knows what it
+-- used to have.
+--
+-- Callers must only trust this when the local set was genuinely read; an empty
+-- `localList` that stands for "could not read" would delete everything.
+function SyncLogic.computeDeletions(watermark, localList)
+    local live = {}
+    for _, a in ipairs(localList or {}) do
+        if a.annotation_id then live[a.annotation_id] = true end
+    end
+    local deleted = {}
+    for _, id in ipairs(watermark or {}) do
+        if not live[id] then table.insert(deleted, id) end
+    end
+    return deleted
+end
+
+-- Read the device's live annotation set, and say whether it is actually known.
+--
+-- This is the guard `computeDeletions` above demands, and it lives here rather
+-- than at the call site because the two must agree: the caller passes the list
+-- to both, and only this function can tell "the user has no highlights" from
+-- "this device could not be asked". Deriving that from a provider's static
+-- capability flag instead — `push_all_local`, which is a constant — makes every
+-- failed read indistinguishable from a full delete, which is #920 from the
+-- device's side of the wire.
+--
+-- Returns `list, known`. `known` is false when the set could not be read, and
+-- `list` is then an empty table so callers can still diff safely; they must not
+-- derive deletions from it. A provider that throws is treated as unreadable, not
+-- as empty — a raise is the least trustworthy answer of all.
+function SyncLogic.resolveLocalSet(provider, volume_id)
+    if type(provider) ~= "table" or type(provider.readAll) ~= "function" then
+        return {}, false
+    end
+    -- The Kobo provider addresses rows by VolumeID, so without one it cannot
+    -- read the device at all. `push_all_local` providers enumerate the open
+    -- document instead and need no volume.
+    if not (provider.push_all_local or volume_id) then
+        return {}, false
+    end
+    local ok, list = pcall(provider.readAll, volume_id)
+    if not ok or type(list) ~= "table" then
+        return {}, false
+    end
+    return list, true
+end
+
+-- Everything the push needs to know about this device's own set, decided here
+-- rather than at the call site.
+--
+-- The call site is a callback inside a 1600-line file that no test can reach,
+-- so any authority logic written there is unexecutable by construction — and
+-- the bug this replaces lived there for exactly that reason. Returning the
+-- decision as data means the whole path, provider read through to "which ids do
+-- we tell the server to delete", runs in the test suite.
+--
+--   list      -- the device's live annotations, {} when they could not be read
+--   known     -- whether that list is a genuine read (see resolveLocalSet)
+--   deletions -- ids to name to the server; ALWAYS empty on an unknown read
+--   may_save_watermark -- whether `list` is fit to become the new watermark;
+--                         saving a placeholder would make the next sync believe
+--                         the device had nothing to begin with
+function SyncLogic.planLocalContribution(provider, volume_id, watermark)
+    local list, known = SyncLogic.resolveLocalSet(provider, volume_id)
+    return {
+        list = list,
+        known = known,
+        deletions = known and SyncLogic.computeDeletions(watermark, list) or {},
+        may_save_watermark = known,
+    }
+end
+
 function SyncLogic.diffAnnotations(localList, remoteList)
     local function byId(list)
         local m = {}

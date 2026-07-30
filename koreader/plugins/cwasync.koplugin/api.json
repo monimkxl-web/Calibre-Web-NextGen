@@ -48,11 +48,17 @@
                 "document",
                 "annotations"
             ],
+            "optional_params" : [
+                "deleted",
+                "delete_source"
+            ],
             "payload" : [
                 "document",
-                "annotations"
+                "annotations",
+                "deleted",
+                "delete_source"
             ],
-            "expected_status" : [200, 401, 503]
+            "expected_status" : [200, 400, 401, 503]
         }
     }
 }

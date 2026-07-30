@@ -24,6 +24,13 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
+# CI selects with -m "smoke or unit"; without this the whole file is deselected
+# and EXPECTED_PLUGIN_VERSION below — the anchor tying the plugin version to the
+# release tag — never gates anything.
+pytestmark = pytest.mark.unit
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_DIR = REPO_ROOT / "koreader" / "plugins" / "cwasync.koplugin"
 MAIN_LUA = PLUGIN_DIR / "main.lua"
@@ -33,9 +40,13 @@ SYNC_LOGIC_TEST_LUA = PLUGIN_DIR / "tests" / "sync_logic_test.lua"
 # Standing rule: plugin version mirrors the CWNG release tag (drop the `v`).
 # Update this in lockstep with main.lua on every plugin-touching release — it is
 # a deliberate forcing function, not a value to read dynamically. Currently
-# 4.1.11 (latest shipped plugin tag; the release train performs future source
-# bumps when a plugin-touching release is tagged).
-EXPECTED_PLUGIN_VERSION = "4.1.11"
+# 4.1.25 (the release that lets a KOReader highlight deletion reach the server at
+# all: `api.json` declared `deleted`/`delete_source` for the body but not as
+# expected params, so lua-Spore's validate() raised and the push was never built,
+# #920). The bump is load-bearing here: the Updates Manager compares this string
+# to decide whether a device needs the new plugin, so a device-side fix shipped
+# without it would never reach anyone.
+EXPECTED_PLUGIN_VERSION = "4.1.25"
 
 
 def _read(path: Path) -> str:

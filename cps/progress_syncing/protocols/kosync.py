@@ -19,6 +19,7 @@ Protocol Specification:
         * GET  /kosync/syncs/progress/<document> - Get reading progress
         * PUT  /kosync/syncs/progress - Update reading progress
         * GET  /kosync - Plugin download page
+        * GET  /kosync/export - Bulk export of all progress (non-protocol)
 
 Security:
     - All API endpoints use HTTP Basic Authentication
@@ -46,7 +47,7 @@ from ...kobo import push_reading_state_to_hardcover
 from flask import Blueprint, request, jsonify
 from flask_babel import gettext as _
 from werkzeug.security import check_password_hash
-from sqlalchemy import func, desc
+from sqlalchemy import func, desc, cast, String
 from sqlalchemy.exc import SQLAlchemyError, OperationalError, InvalidRequestError
 
 from ... import logger, ub, csrf, config, constants, services, usermanagement
@@ -365,6 +366,27 @@ def enrich_response_with_book_info(response_data: Dict[str, Any], document_check
     return response_data, book_id, book_format, book_title, checksum_version
 
 
+def _ensure_visible_reading_state(book_read, user_id: int, book_id: int):
+    """Return the bookmark used by both book-detail progress displays.
+
+    ``KOSyncProgress`` is KOReader's device-to-device carrier, while the
+    classic and SPA book pages deliberately read
+    ``KoboReadingState.current_bookmark``. Existing ``ReadBook`` rows can
+    predate Kobo/KOReader state (or have a partial legacy state), so creating
+    this graph only alongside a brand-new ``ReadBook`` leaves otherwise valid
+    syncs detached from the UI (#627).
+    """
+    reading_state = book_read.kobo_reading_state
+    if reading_state is None:
+        reading_state = ub.KoboReadingState(user_id=user_id, book_id=book_id)
+        book_read.kobo_reading_state = reading_state
+    if reading_state.current_bookmark is None:
+        reading_state.current_bookmark = ub.KoboBookmark()
+    if reading_state.statistics is None:
+        reading_state.statistics = ub.KoboStatistics()
+    return reading_state.current_bookmark
+
+
 def update_book_read_status(user, book_id: int, percentage: float) -> None:
     """
     Update the user's ReadBook status based on reading progress percentage.
@@ -432,10 +454,12 @@ def update_book_read_status(user, book_id: int, percentage: float) -> None:
 
         book_read.last_modified = datetime.now(timezone.utc)
 
-        # Update KoboBookmark progress_percent if it exists
-        if book_read.kobo_reading_state and book_read.kobo_reading_state.current_bookmark:
-            book_read.kobo_reading_state.current_bookmark.progress_percent = percentage
-            book_read.kobo_reading_state.current_bookmark.last_modified = datetime.now(timezone.utc)
+        # Keep the independent book-detail/UI carrier in lockstep with the
+        # accepted KOSync position, including legacy ReadBook rows that have no
+        # KoboReadingState yet (#627).
+        bookmark = _ensure_visible_reading_state(book_read, user_id, book_id)
+        bookmark.progress_percent = percentage
+        bookmark.last_modified = datetime.now(timezone.utc)
 
     else:
         # Create new ReadBook record
@@ -454,15 +478,10 @@ def update_book_read_status(user, book_id: int, percentage: float) -> None:
             book_read.last_time_started_reading = datetime.now(timezone.utc)
             log.info(f"User {user_id} started reading book {book_id} (new entry)")
 
-        # Create associated KoboReadingState
-        kobo_reading_state = ub.KoboReadingState(
-            user_id=user_id,
-            book_id=book_id
-        )
-        kobo_reading_state.current_bookmark = ub.KoboBookmark()
-        kobo_reading_state.current_bookmark.progress_percent = percentage
-        kobo_reading_state.statistics = ub.KoboStatistics()
-        book_read.kobo_reading_state = kobo_reading_state
+        # Create the same complete visible state graph as the existing-row
+        # path. Keeping one constructor prevents the two branches drifting.
+        bookmark = _ensure_visible_reading_state(book_read, user_id, book_id)
+        bookmark.progress_percent = percentage
 
         ub.session.add(book_read)
         log.info(f"User {user_id} book {book_id} created with status {new_status} "
@@ -731,6 +750,238 @@ def get_progress(document: str):
         return handle_sync_error(KOSyncError(ERROR_INTERNAL, "Database error"))
     except Exception as e:
         log.error(f"get_progress: Unexpected error: {str(e)}")
+        return handle_sync_error(KOSyncError(ERROR_INTERNAL, "Internal server error"))
+
+
+def _is_ascii_book_id(document: str) -> bool:
+    """True if ``document`` is a plain ASCII-decimal Calibre book id.
+
+    ``str.isdecimal()`` also accepts non-ASCII digit scripts (e.g. Arabic-Indic)
+    that ``int()`` folds onto the same value, which would let two distinct
+    ``document`` strings alias the same book id. Requiring ASCII digits keeps the
+    parse unambiguous. The length cap keeps an all-digit KOReader checksum from
+    overflowing SQLite's 64-bit INTEGER in the ``in_()`` lookup.
+    """
+    return document.isascii() and document.isdecimal() and len(document) <= 18
+
+
+_ASCII_LOWER = {codepoint: codepoint + 32 for codepoint in range(ord("A"), ord("Z") + 1)}
+
+
+def _nocase_key(identifier_type: str) -> str:
+    """
+    Fold an identifier type to its export key, folding ASCII A-Z and nothing else.
+
+    The invariant this has to hold is that two identifier types which can
+    coexist on one book never collide on the same key, or the export silently
+    drops a value. Calibre's ``identifiers`` table is ``UNIQUE(book, type)``
+    under SQLite's NOCASE collation, which folds ASCII A-Z only, so folding the
+    same range is enough: any two types sharing a key are NOCASE-equal, and
+    NOCASE-equal types cannot both exist on a book.
+
+    Python's ``str.lower()`` is not enough. It also folds non-ASCII: U+212A
+    KELVIN SIGN lowercases to ASCII ``"k"``. A book can legally carry both that
+    code point and ASCII ``"k"`` as separate types, and ``str.lower()`` would
+    collapse them onto one key and drop a value, with no ``ORDER BY`` deciding
+    which survives.
+
+    This is finer than NOCASE at embedded NUL, where SQLite compares only up to
+    the NUL. That is the safe direction: it distinguishes types the database
+    already refuses to store side by side, so it can never merge two rows.
+    """
+    return identifier_type.translate(_ASCII_LOWER)
+
+
+@csrf.exempt
+@kosync.route("/kosync/export", methods=["GET"])
+def export_progress():
+    """
+    Export all the authenticated user's reading progress as JSON,
+    plus book title, authors and identifiers.
+
+    Not part of the KOReader protocol, it's meant to be a bulk read-only export
+    to feed data into other services.
+    Auth is handled as other KOSync endpoints: HTTP Basic, app passwords supported.
+
+    Because this is not part of the protocol, percentage is exported as stored
+    (0-100) instead of the 0-1 decimal that KOReader expects.
+
+    Entry format:
+        {
+            "calibre_book_id": 42,  # Calibre book id
+            "created_at": "...",    # From Kobo bookmark (reading started), may be null
+            "last_modified": "...", # From the kosync progress timestamp
+            "percentage": 45.67,
+            "title": "...",
+            "authors": [...],       # [] for books without authors
+            "identifiers": {...},   # {type: value} map, {} when none found
+        }
+
+    Author names are handed out in display form, with Calibre's escaped "|"
+    turned back into the comma it stands for. Identifier values are verbatim;
+    their type keys are ASCII-lowercased, which keeps two types the library
+    stores separately from collapsing onto one key.
+
+    Timestamps are UTC, ISO 8601 with explicit offset. Rows that don't resolve
+    to a Calibre library book (checksum-keyed records that never converged after
+    #633, or books since deleted) carry no identifiable metadata and are
+    omitted from the export.
+
+    Returns:
+        200: JSON array of progress entries
+        400: Database or internal error (via handle_sync_error)
+        401: Unauthorized if authentication fails
+        503: KOReader sync disabled
+    """
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+
+    user = authenticate_user()
+    if not user:
+        return create_sync_response(
+            {"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401
+        )
+
+    try:
+        from ... import calibre_db
+        from ...db import Authors, books_authors_link, Books, Identifiers
+        from ...duplicates import get_common_filters
+
+        progress_rows = (
+            ub.session.query(
+                KOSyncProgress.document,
+                KOSyncProgress.percentage,
+                KOSyncProgress.timestamp,
+                func.min(ub.KoboBookmark.created_at).label("created_at"),
+            )
+            .select_from(KOSyncProgress)
+            .outerjoin(
+                ub.KoboReadingState,
+                (ub.KoboReadingState.user_id == KOSyncProgress.user_id)
+                & (
+                    cast(ub.KoboReadingState.book_id, String) == KOSyncProgress.document
+                ),
+            )
+            .outerjoin(
+                ub.KoboBookmark,
+                ub.KoboBookmark.kobo_reading_state_id == ub.KoboReadingState.id,
+            )
+            .filter(KOSyncProgress.user_id == user.id)
+            .group_by(KOSyncProgress.id)
+            .order_by(KOSyncProgress.timestamp)
+            .all()
+        )
+        if not progress_rows:
+            return jsonify([])
+
+        # Documents are book ids only after #633
+        # older records still carry raw file checksums, which can't be looked up in Calibre.
+        # The length cap keeps an all-digit checksum (rare but possible in hex)
+        # from overflowing SQLite's 64-bit INTEGER in the in_() lookup.
+        # Dedup up-front: a user can accumulate many progress rows for the same
+        # id, and duplicate binds needlessly widen the IN() below.
+        book_ids = sorted({
+            int(row.document)
+            for row in progress_rows
+            if _is_ascii_book_id(row.document)
+        })
+
+        calibre_books = {}
+        if book_ids:
+            # SECURITY: constrain to books THIS user is allowed to see. The
+            # `document` value is attacker-controlled (update_progress stores any
+            # non-empty key verbatim), so without the per-user visibility filter
+            # a restricted account could seed ids 1..N and enumerate the title +
+            # authors of books hidden from it by denied tags, hidden-book, the
+            # restricted custom column, or a language filter. get_common_filters
+            # is the same single-source-of-truth predicate the duplicate scanner
+            # uses off the request context (current_user is not populated on this
+            # Basic-auth path). strict=True makes it FAIL CLOSED — if the filter
+            # can't be built we want the enclosing except to return an error,
+            # never a silently-unrestricted dump.
+            visibility_filter = get_common_filters(user_id=user.id, strict=True)
+
+            # Chunk the id lookup so a user with a very large library (or one who
+            # has seeded many numeric progress rows) can't blow past the SQLite
+            # host's bound-parameter limit and 500 the export.
+            _CHUNK = 500
+            for start in range(0, len(book_ids), _CHUNK):
+                chunk = book_ids[start:start + _CHUNK]
+                calibre_query = (
+                    calibre_db.session.query(Books.id, Books.title, Authors.name)
+                    .select_from(Books)
+                    .outerjoin(books_authors_link, Books.id == books_authors_link.c.book)
+                    .outerjoin(Authors, Authors.id == books_authors_link.c.author)
+                    .filter(Books.id.in_(chunk))
+                    .filter(visibility_filter)
+                    .order_by(Books.id, Authors.sort)
+                    .all()
+                )
+                matched_ids = set()
+                for book_id, title, author_name in calibre_query:
+                    matched_ids.add(book_id)
+                    entry = calibre_books.setdefault(
+                        book_id, {"title": title, "authors": [], "identifiers": {}}
+                    )
+                    # Names are accumulated as stored and un-escaped on the way
+                    # out, so two rows the library keeps apart stay apart here.
+                    if author_name and author_name not in entry["authors"]:
+                        entry["authors"].append(author_name)
+
+                # SECURITY: visibility_filter is not needed since matched_ids
+                # contains already visibility filtered entries only
+                if matched_ids:
+                    identifier_rows = (
+                        calibre_db.session.query(
+                            Identifiers.book, Identifiers.type, Identifiers.val
+                        )
+                        .filter(Identifiers.book.in_(matched_ids))
+                        .all()
+                    )
+                    for book_id, identifier_type, identifier_value in identifier_rows:
+                        if identifier_type and identifier_value:
+                            calibre_books[book_id]["identifiers"][
+                                _nocase_key(identifier_type)
+                            ] = identifier_value
+
+        def utc_isoformat(value):
+            return value.replace(tzinfo=timezone.utc).isoformat() if value else None
+
+        result = []
+        for row in progress_rows:
+            book_id = int(row.document) if _is_ascii_book_id(row.document) else None
+            book = calibre_books.get(book_id)
+            if book is None:
+                # Skips books not found in Calibre, either deleted or still with checksum.
+                # In any case, they won't be identifiable to ingesting service so it's no use to export them.
+                continue
+
+            result.append(
+                {
+                    "calibre_book_id": book_id,
+                    "created_at": utc_isoformat(row.created_at),
+                    "last_modified": utc_isoformat(row.timestamp),
+                    "percentage": row.percentage,
+                    # Calibre escapes a comma inside a single author name as
+                    # "|", so "William H. Keith, Jr." is stored as
+                    # "William H. Keith| Jr.". Every other serializing path
+                    # un-escapes it before handing the name out (#730/#732);
+                    # this export predates that sweep, and a raw "|" defeats the
+                    # author matching an ingesting service does.
+                    "authors": [name.replace("|", ",") for name in book["authors"]],
+                    "title": book["title"],
+                    "identifiers": book["identifiers"],
+                }
+            )
+
+        return jsonify(result)
+
+    except SQLAlchemyError as e:
+        log.error("export_progress: database error: %s", e)
+        return handle_sync_error(KOSyncError(ERROR_INTERNAL, "Database error"))
+    except Exception as e:
+        log.error("export_progress: unexpected error: %s", e)
         return handle_sync_error(KOSyncError(ERROR_INTERNAL, "Internal server error"))
 
 

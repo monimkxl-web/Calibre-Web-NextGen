@@ -15,6 +15,7 @@ from sqlalchemy.sql.expression import or_
 
 from . import config, constants, logger, ub
 from .ub import User
+from .duplicate_notice import duplicate_setup_notice_dismissed
 
 # CWA specific imports
 from datetime import datetime
@@ -29,13 +30,11 @@ log = logger.create()
 
 
 def _duplicate_setup_notice_dismissed():
-    notice_file = f"/app/cwa_duplicate_index_setup_notice_{getattr(current_user, 'id', 'unknown')}"
-    return os.path.isfile(notice_file)
+    return duplicate_setup_notice_dismissed(getattr(current_user, 'id', 'unknown'))
 
 
 def duplicate_index_setup_notification(settings, cwa_db=None):
-    notice_file = f"/app/cwa_duplicate_index_setup_notice_{getattr(current_user, 'id', 'unknown')}"
-    if os.path.isfile(notice_file):
+    if duplicate_setup_notice_dismissed(getattr(current_user, 'id', 'unknown')):
         return False
 
     try:
@@ -186,8 +185,15 @@ def get_sidebar_config(kwargs=None):
 # Checks if an update for CWA is available, returning True if yes
 def cwa_update_available() -> tuple[bool, str, str]:
     try:
+        # Imported here rather than at module scope: cps.services.__init__
+        # pulls in the optional integrations (goodreads, ldap, kobo, …) and
+        # render_template is imported very early in app setup.
+        from .services.latest_release import get_latest_release_tag
+
         current_version = constants.INSTALLED_VERSION
-        tag_name = constants.STABLE_VERSION
+        # Resolved on demand and cached, NOT read from a boot-time snapshot —
+        # see cps/services/latest_release.py for why (fork #1108).
+        tag_name = get_latest_release_tag()
 
         def _normalize_version(value: str) -> str:
             return (value or "").lstrip("vV")

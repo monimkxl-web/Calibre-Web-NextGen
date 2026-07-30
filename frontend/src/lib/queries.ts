@@ -1,13 +1,13 @@
 import { keepPreviousData, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   apiGet, apiPost, apiUpload, apiPostForm, ApiError,
-  navigateToLogout,
+  navigateToLogout, noteSessionIdentity,
   getMetadataProviders, setMetadataProviderActive,
 } from './api';
-import { removeBookFromCache } from './scrollCache';
+import { removeBookFromCache, applyBookEditToCache } from './scrollCache';
 import type { MetadataProvider, MetaSearchResponse } from './api';
 import type {
-  Me, BooksPage, BookDetail, EntityList, Shelf, ShelfDetail,
+  Me, Book, BooksPage, BookDetail, EntityList, Shelf, ShelfDetail,
   SearchOptions, AdvancedSearchParams, AdvSearchResult, Account, ProfileUpdate,
   BookMetadata, MetadataUpdate, UploadResult, AdminUser, AboutInfo, TaskItem, AuthConfig,
 } from './api';
@@ -40,6 +40,12 @@ export interface BooksQuery {
   entityId?: string | number;
   /** Discovery view (hot/discover/rated/favorites/archived) — sent as ?filter=. */
   view?: DiscoveryView;
+  /** SPA-only escape hatch: include this user's hidden books in Your Library. */
+  showHidden?: boolean;
+  /** Off while a saved default view drives the library from the advanced-search
+   *  endpoint instead (#928) — the hook must still be called (hook order), but
+   *  firing it would spend a request whose result is discarded. */
+  enabled?: boolean;
 }
 
 export function useMe() {
@@ -47,7 +53,11 @@ export function useMe() {
     queryKey: ['me'],
     queryFn: async () => {
       try {
-        return await apiGet<Me>('/api/v1/auth/me', { auth: 'public' });
+        const me = await apiGet<Me>('/api/v1/auth/me', { auth: 'public' });
+        // App bootstrap runs this first, so by the time any protected call can
+        // fail we know whether a real session exists to lose (#1074).
+        noteSessionIdentity(!!me.role?.anonymous);
+        return me;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) return null;
         throw err;
@@ -81,6 +91,13 @@ export function useLogin() {
     mutationFn: (vars: { username: string; password: string; remember?: boolean }) =>
       apiPost<Me>('/api/v1/auth/login', vars, { auth: 'public' }),
     onSuccess: (data) => {
+      // Seeding the me-cache flips the app to the authenticated tree straight
+      // away, so protected calls can fire before the invalidation below has
+      // refetched /auth/me. Note the identity from the payload we are seeding
+      // with, or a session that dies inside that window looks to the classifier
+      // like a guest who was never signed in and escapes the expiry path
+      // (#824/#1067) that #1074 narrowed.
+      noteSessionIdentity(!!data.role?.anonymous);
       queryClient.setQueryData(['me'], data);
       void queryClient.invalidateQueries({ queryKey: ['me'] });
     },
@@ -117,6 +134,9 @@ export function useMagicLinkPoll() {
       apiPost<MagicLinkPoll>('/api/v1/auth/magic-link/poll', { token }, { auth: 'public' }),
     onSuccess: (data) => {
       if (data.status === 'success') {
+        // Same seeding window as useLogin above — record the identity we are
+        // seeding with so an expiry during it is still classified as a loss.
+        noteSessionIdentity(!!data.user.role?.anonymous);
         queryClient.setQueryData(['me'], data.user);
         void queryClient.invalidateQueries({ queryKey: ['me'] });
       }
@@ -165,26 +185,43 @@ export function useLogout() {
 }
 
 export function useBooks(q: BooksQuery) {
-  const { page, perPage = 24, search = '', sort = 'new', readFilter = 'all', entityKind, entityId, view } = q;
+  const {
+    page, perPage = 24, search = '', sort = 'new', readFilter = 'all',
+    entityKind, entityId, view, showHidden = false, enabled = true,
+  } = q;
   const params = new URLSearchParams();
   params.set('page', String(page));
   params.set('per_page', String(perPage));
   params.set('sort', sort);
-  // The API's search path is separate from entity/read filtering, so search is
-  // only sent in the unfiltered library view (the UI hides the search box when
-  // an entity filter is active).
+  // The API's search path is separate from entity/read filtering, so `search`
+  // is only sent in the unfiltered library view.
+  //
+  // The previous wording claimed "the UI hides the search box when an entity
+  // filter is active". It does not — TopBar renders the field unconditionally
+  // (no entityKind/view reference in that component at all). The reason this is
+  // nonetheless safe is different and worth stating correctly: the TopBar
+  // search is a <form onSubmit>, and submitting navigates to the unfiltered
+  // library, so a term is never typed into a still-filtered query. Verified
+  // against a running instance — typing alone issues no /api/v1/books request
+  // regardless of the active view.
+  //
+  // It matters that this is right, because the wrong version reads as "there is
+  // a guard elsewhere", which invites someone to remove this condition.
   if (search && !entityKind && !view) params.set('search', search);
   // A discovery view (hot/discover/rated/favorites/archived) owns ?filter=;
   // otherwise the read/unread segmented control does.
   if (view) params.set('filter', view);
   else if (readFilter !== 'all') params.set('filter', readFilter);
+  if (showHidden && !entityKind && !view) params.set('show_hidden', '1');
   if (entityKind && entityId !== undefined && entityId !== '') {
     params.set(entityKind, String(entityId));
   }
   return useQuery<BooksPage>({
-    queryKey: ['books', page, perPage, search, sort, readFilter, entityKind ?? '', entityId ?? '', view ?? ''],
+    queryKey: ['books', page, perPage, search, sort, readFilter,
+      entityKind ?? '', entityId ?? '', view ?? '', showHidden],
     queryFn: () => apiGet<BooksPage>(`/api/v1/books?${params.toString()}`),
     placeholderData: (prev) => prev,
+    enabled,
   });
 }
 
@@ -195,6 +232,19 @@ export function useEntityList(plural: string) {
     queryKey: ['entities', plural],
     queryFn: () => apiGet<EntityList>(`/api/v1/${plural}`),
     staleTime: 60000,
+  });
+}
+
+export function useRenameTag(id: string | number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string) => apiPost<{ id: number; name: string }>(`/api/v1/tags/${id}`, { name }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['entities', 'tags'] });
+      void qc.invalidateQueries({ queryKey: ['books'] });
+      void qc.invalidateQueries({ queryKey: ['book'] });
+      void qc.invalidateQueries({ queryKey: ['metadata'] });
+    },
   });
 }
 
@@ -243,7 +293,8 @@ export function useToggleArchived(id: string | number) {
 export function useToggleHidden(id: string | number) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => apiPost<{ hidden: boolean }>(`/api/v1/books/${id}/hidden`),
+    mutationFn: (hidden: boolean) =>
+      apiPost<{ hidden: boolean }>(`/api/v1/books/${id}/hidden`, { hidden }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['book', String(id)] });
       void qc.invalidateQueries({ queryKey: ['books'] });
@@ -380,7 +431,8 @@ export interface AdminConfig {
   config_books_per_page: number;
   config_random_books: number;
   config_authors_max: number;
-  config_theme: number;
+  /** ui_themes slug (e.g. "light"), not the legacy int code — see #736. */
+  config_theme: string;
   config_default_language: string;
   config_default_locale: string;
   config_server_announcement: string;
@@ -599,6 +651,30 @@ export function useBookMetadata(id: string | number) {
   });
 }
 
+/** The list-item fields a metadata edit can change, in the shape the catalog
+ *  grid holds them. The editable-metadata endpoint returns authors '&'-joined
+ *  and tags comma-separated, and the save path splits the submitted strings the
+ *  same way (cps/editbooks.py), so mirroring that split here reproduces what the
+ *  next list fetch would return rather than guessing at it.
+ *
+ *  Only fields the payload actually carries are patched: a partial response
+ *  must not blank a card's authors or tags on its way past. */
+function bookFieldsFromMetadata(m: BookMetadata): Partial<Book> {
+  const names = (value: string, sep: string) =>
+    value.split(sep).map((s) => s.trim()).filter(Boolean);
+  const patch: Partial<Book> = {};
+  if (typeof m.title === 'string') patch.title = m.title;
+  if (typeof m.authors === 'string') patch.authors = names(m.authors, '&');
+  if (typeof m.tags === 'string') patch.tags = names(m.tags, ',');
+  if (typeof m.series === 'string') {
+    patch.series = m.series || null;
+    const raw = String(m.series_index ?? '').trim();
+    const index = raw === '' ? NaN : Number(raw);
+    patch.series_index = m.series && Number.isFinite(index) ? index : null;
+  }
+  return patch;
+}
+
 export function useUpdateMetadata(id: string | number) {
   const qc = useQueryClient();
   return useMutation({
@@ -607,12 +683,21 @@ export function useUpdateMetadata(id: string | number) {
       qc.setQueryData(['metadata', String(id)], data);
       // The detail/catalog views show the same fields — refresh them.
       void qc.invalidateQueries({ queryKey: ['book', String(id)] });
-      // A title/author edit can make this book stop matching both a restored
-      // catalog snapshot and react-query's retained page for that search. Drop
-      // both layers: otherwise the retained page is replayed on remount and
-      // dedupAppend re-adds the stale card before the refetch can return empty.
-      removeBookFromCache(Number(id));
+      // Carry the edit into any cached catalog snapshot. This used to evict the
+      // book outright, which is what a DELETE needs but not an edit: the book
+      // still exists, and the grid's merge only upserts or appends, so an
+      // evicted book returned as the last card of everything loaded — reported
+      // as "items disappear from results after edit" (#1169).
+      applyBookEditToCache(Number(id), bookFieldsFromMetadata(data));
+      // A title/author edit can make this book stop matching react-query's
+      // retained page for an active search. Drop those pages rather than
+      // invalidate: a retained page is replayed on remount and the merge would
+      // re-add the stale card before the refetch could return without it.
+      // ['adv-search'] is a separate key family and needs the same treatment —
+      // it backs the saved default library view (#498) and the advanced-search
+      // page, whose membership an edit can equally change.
       qc.removeQueries({ queryKey: ['books'] });
+      qc.removeQueries({ queryKey: ['adv-search'] });
     },
   });
 }
@@ -764,11 +849,19 @@ export interface ReaderSettings {
   reflow: boolean;
 }
 
+/** A 401 is a definitive answer, not a flaky one. A guest has no bookmark and no
+ *  saved reader settings — both endpoints say so by design — and the reader waits
+ *  for these two queries to settle before it starts epub.js, so retrying a
+ *  settled "no" just spends the guest's whole boot on re-asking (#1074). */
+const retryUnlessUnauthorized = (failureCount: number, error: unknown) =>
+  !(error instanceof ApiError && error.status === 401) && failureCount < 3;
+
 export function useReaderSettings() {
   return useQuery<{ reader: ReaderSettings }>({
     queryKey: ['reader-settings'],
     queryFn: () => apiGet<{ reader: ReaderSettings }>('/api/v1/reader/settings'),
     staleTime: 60_000,
+    retry: retryUnlessUnauthorized,
   });
 }
 
@@ -785,6 +878,7 @@ export function useBookmark(bookId: string | number, format = 'epub') {
     queryFn: () => apiGet<{ bookmark: string | null }>(
       `/api/v1/books/${bookId}/bookmark?format=${encodeURIComponent(format)}`),
     staleTime: 0,
+    retry: retryUnlessUnauthorized,
   });
 }
 
@@ -813,6 +907,11 @@ export function useUpdateProfile() {
       qc.setQueryData(['account'], data);
       // name/locale also surface in the top bar via useMe
       void qc.invalidateQueries({ queryKey: ['me'] });
+      // Built-in magic-shelf names are translated by the authenticated API.
+      // Refetch them after a locale change so request-local display text does
+      // not remain cached in the previous language (#886).
+      void qc.invalidateQueries({ queryKey: ['magicshelves'] });
+      void qc.invalidateQueries({ queryKey: ['magicshelf'] });
     },
   });
 }
@@ -854,10 +953,13 @@ export function useSearchOptions() {
 
 /** Run advanced search. `params` is null until the user submits, which keeps the
  *  query disabled (and the results pane empty) on first load. */
-export function useAdvancedSearch(params: AdvancedSearchParams | null, page: number) {
+/** Advanced search. `perPage` defaults to the search page's own page size; the
+ *  library passes its measured grid size when a saved default view drives it
+ *  (#928), so filtered rows fill the grid exactly like unfiltered ones. */
+export function useAdvancedSearch(params: AdvancedSearchParams | null, page: number, perPage = 24) {
   return useQuery<AdvSearchResult>({
-    queryKey: ['adv-search', params, page],
-    queryFn: () => apiPost<AdvSearchResult>('/api/v1/search/advanced', { ...params, page, per_page: 24 }),
+    queryKey: ['adv-search', params, page, perPage],
+    queryFn: () => apiPost<AdvSearchResult>('/api/v1/search/advanced', { ...params, page, per_page: perPage }),
     enabled: params !== null,
     placeholderData: (prev) => prev,
   });
@@ -886,8 +988,33 @@ export function useShelfMembership() {
 
 // ── Magic shelves (smart collections) ────────────────────────────────────────
 
-export interface MagicRule { id: string; operator: string; value: string }
+export interface MagicRule { id: string; operator: string; value: string | string[] }
 export interface MagicRuleSet { condition: 'AND' | 'OR'; rules: MagicRule[] }
+export interface MagicRuleField {
+  id: string;
+  label: string;
+  type: 'string' | 'integer' | 'double' | 'date' | 'datetime';
+  input?: 'select' | 'radio';
+  values?: Record<string, string | number>;
+  operators: string[];
+}
+export interface MagicRuleOperator {
+  type: string;
+  label: string;
+  nb_inputs?: number;
+}
+export interface MagicRuleSchema {
+  fields: MagicRuleField[];
+  operators: MagicRuleOperator[];
+}
+
+export function useMagicShelfRuleSchema() {
+  return useQuery<MagicRuleSchema>({
+    queryKey: ['magicshelf-rule-schema'],
+    queryFn: () => apiGet<MagicRuleSchema>('/api/v1/magicshelves/rule-schema'),
+    staleTime: 300000,
+  });
+}
 
 export function useMagicShelfPreview() {
   return useMutation({
@@ -916,7 +1043,29 @@ export function useEditMagicShelf(id: string | number) {
   });
 }
 
-export interface MagicShelfItem { id: number; name: string; icon: string; is_public: boolean; is_owner: boolean }
+/** #870 — flip only the Kobo-sync mark on a smart shelf. The classic
+ *  /magicshelf/<id>/edit route is a whole-shelf save (name + icon + rules), so
+ *  a toggle that reused it would have to round-trip the rule set and could
+ *  clobber a concurrent edit. This hits the narrow /api/v1 write instead. */
+export function useToggleMagicShelfKoboSync(id: string | number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (kobo_sync: boolean) =>
+      apiPost<{ id: number; kobo_sync: boolean; warning?: string }>(
+        `/api/v1/magicshelf/${id}/kobo-sync`, { kobo_sync }),
+    // Awaited, not fire-and-forget: the button's disabled state tracks
+    // isPending, and its label reads the *query* cache. Returning the promise
+    // keeps the mutation pending until the refetch lands, so a second click
+    // can't compute `!data.kobo_sync` from the pre-toggle value and re-send
+    // the write it just made.
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: ['magicshelves'] }),
+      qc.invalidateQueries({ queryKey: ['magicshelf', String(id)] }),
+    ]),
+  });
+}
+
+export interface MagicShelfItem { id: number; name: string; icon: string; is_public: boolean; is_owner: boolean; is_system: boolean; kobo_sync?: boolean }
 
 export function useMagicShelves() {
   return useQuery<{ items: MagicShelfItem[] }>({
@@ -927,7 +1076,8 @@ export function useMagicShelves() {
 }
 
 export function useMagicShelfBooks(id: string | number, page = 1) {
-  return useQuery<{ id: number; name: string; icon: string; is_owner: boolean } & BooksPage>({
+  return useQuery<{ id: number; name: string; icon: string; is_owner: boolean; is_system: boolean;
+    kobo_sync?: boolean } & BooksPage>({
     queryKey: ['magicshelf', String(id), page],
     queryFn: () => apiGet(`/api/v1/magicshelf/${id}?page=${page}`),
     enabled: String(id).length > 0,
@@ -983,6 +1133,17 @@ export function useDismissDuplicate() {
   return useMutation({
     mutationFn: (groupHash: string) =>
       apiPost(`/duplicates/dismiss/${encodeURIComponent(groupHash)}`),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['duplicates'] }),
+  });
+}
+
+/** Queue a manual full duplicate scan (#1048). Runs as a background task, so the
+ *  response only confirms it was queued — the list refreshes when it finishes. */
+export function useTriggerDuplicateScan() {
+  const qc = useQueryClient();
+  return useMutation<{ success?: boolean; message?: string; task_id?: string;
+    queued?: boolean; already_running?: boolean }>({
+    mutationFn: () => apiPost('/api/v1/duplicates/scan'),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['duplicates'] }),
   });
 }

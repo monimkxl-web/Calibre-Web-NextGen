@@ -56,6 +56,608 @@ export interface WhatsNewRelease {
 /** Newest release first. The `whats-new-populate` skill prepends here. */
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: 'v4.1.25',
+    date: '2026-07-30',
+    items: [
+      {
+        title: 'Removing a highlight in KOReader now removes it everywhere',
+        body: 'Highlights you created synced fine, but deleting one reported "Server push failed" and the highlight stayed on the server — reopen the book on another device and it was still there. The plugin was refusing its own delete request before it ever reached the network, which is why nothing appeared in the server log either. Update the NextGen Progress Sync plugin to 4.1.25 on each device; updating the container alone will not fix it.',
+        category: 'Sync',
+        link: { to: '/account', label: 'Manage sync & app passwords' },
+      },
+      {
+        title: 'Edit your own calibre columns in the new interface',
+        body: 'Your custom columns — page counts, reading status, notes, shelf location — appeared on a book\'s page but there was nowhere to change them, so setting one meant switching back to the classic view. The edit screen now has a Custom columns section with the right control for each type: a number box, a date picker, a yes/no menu, a star rating, a text area for long notes, and a dropdown for enumerated columns.',
+        category: 'Library',
+      },
+      {
+        title: 'A column containing the word "None" no longer erases itself',
+        body: 'Type None into a notes or comments column, on its own, and the column came back empty after saving — in both the new and the classic editor, with the save reporting success. Anything already in that column was lost. Number and date columns are deliberately unchanged: there the word still clears the field, as it always has.',
+        category: 'Library',
+      },
+      {
+        title: 'Use your own ComicVine key for comic metadata',
+        body: 'ComicVine searches have always gone out on a single key shared by every install, so one busy library can use up the allowance for everyone and searches quietly come back empty. You can now enter your own free key in the Keys panel of the metadata search window and get an allowance of your own. Nothing changes if you would rather not — ComicVine keeps working out of the box.',
+        category: 'Library',
+      },
+      {
+        title: 'Brazilian Portuguese now covers much more of the interface',
+        body: 'With the language set to Brazilian Portuguese, the Hardcover match screens, the announcement email form, backup and restore messages and a long tail of task and error messages still read in English. Worse, 57 phrases held provisional guesses that said something else entirely: "Hardcover ID applied successfully" was carrying the text for "{} user(s) removed successfully". All 57 are corrected and 120 more phrases are now translated.',
+        category: 'Account',
+        link: { to: '/account', label: 'Open account settings' },
+      },
+      {
+        title: 'The admin page no longer links to a release that does not exist',
+        body: 'On a build that was never stamped with a version — running from a source checkout rather than a published Docker image — the version read v0.0.0, and because that looks like an ordinary version it became a link to a release tag of that name, which 404s. It now renders as plain text when there is nothing real to point at, and it agrees with the version the app reports to other services.',
+        category: 'Admin',
+        link: { to: '/admin', label: 'Open Admin' },
+      },
+      {
+        title: 'A mistyped API-key file path can no longer hang the server',
+        body: 'If you supply a provider token by pointing HARDCOVER_TOKEN_FILE or COMICVINE_API_KEY_FILE at a file, the app reads that file when it needs the token. Point it at something that is not a plain file — a named pipe nothing is writing to, or a device like /dev/zero — and the read never finished: the whole app froze, or memory climbed until it was killed. Both now fail cleanly with a log line naming the file.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Ingest stops blaming a plugin you already installed',
+        body: 'When an .acsm fulfillment ticket failed to convert, the log always said no ACSM-capable plugin was installed — even when one had run and had printed the actual reason it gave up. That sent people looking for a missing plugin instead of at the real problem. The log now repeats the plugin\'s own reason, and suggests installing one only when nothing handled the file.',
+        category: 'Under the hood',
+      },
+    ],
+  },
+  {
+    version: 'v4.1.24',
+    date: '2026-07-29',
+    items: [
+      {
+        title: 'KOReader no longer deletes highlights it was unable to read',
+        body: 'To work out what you removed, the plugin compares the highlights on your device now against the ones it last sent, and anything missing is reported to the server as a deletion. A read that came back with nothing — a book closed mid-sync, a locked database, an SD card pulled — was indistinguishable from a book you had cleared by hand, so every highlight in it was deleted, permanently. A sync that cannot see your highlights now leaves them alone; update the NextGen Progress Sync plugin to 4.1.24 on each device to pick this up.',
+        category: 'Sync',
+        link: { to: '/account', label: 'Manage sync & app passwords' },
+      },
+      {
+        title: 'The new interface now reads in French and Dutch throughout',
+        body: 'With the interface set to French or Dutch, much of it still showed English: the sidebar, search, upload, book pages, shelves and settings, along with the appearance and theme options and the whole list of search filter conditions. Nothing failed when this happened — a phrase with no translation quietly renders the English one — so it lasted until someone reading the screens noticed. Both languages are now complete across all 821 phrases the interface can translate, with wording matched to the older screens so tags and shelves keep one name everywhere; Russian is complete too.',
+        category: 'Account',
+        link: { to: '/account', label: 'Open account settings' },
+      },
+      {
+        title: 'Your install notices new releases again',
+        body: 'The "update available" line on the admin page compared your version against a release list fetched once, when the container started. An install that had been running for a week was still comparing against week-old information, and restarting the container is the one thing someone who does not know an update exists has no reason to do. The latest release is now looked up when you open the page.',
+        category: 'Admin',
+        link: { to: '/admin', label: 'Open Admin' },
+      },
+      {
+        title: 'A failed KOReader sync now tells you why',
+        body: 'A sync that did not go through reported only "Server push failed". The plugin knew the reason and discarded it into a debug log that is off unless you have turned it on, so a sync that never left the device looked exactly like one the server had rejected. The reason now appears on screen and is recorded in crash.log.',
+        category: 'Sync',
+      },
+      {
+        title: 'Adding a book no longer fills the log with permission warnings',
+        body: 'Every book that came in printed five warnings about a folder it could not write to. Nothing visible was broken, but because the one-time database upgrades could never record that they had finished, they ran again from scratch on every single import. The background services now agree on where the app keeps its own files, so the upgrades run once and the log stays quiet.',
+        category: 'Under the hood',
+      },
+    ],
+  },
+  {
+    version: 'v4.1.23',
+    date: '2026-07-28',
+    items: [
+      {
+        title: 'A newly imported book keeps its own title and author',
+        body: 'With automatic metadata fetching switched on, importing a book could quietly replace its details with those of an entirely different book — often another title by the same author. Whichever result a metadata site happened to list first was accepted, and the only thing checked was an ISBN, which a freshly imported file usually does not carry. Results are now matched on the title\'s identifying words and refused if they name a different author, so a book that cannot be matched is left exactly as it was imported.',
+        category: 'Library',
+      },
+      {
+        title: 'A book you just edited stays where it was in your library',
+        body: 'Saving a change to a book and heading back to the library left that book missing from the grid until you reloaded the page. Where it did come back it arrived as the very last card of everything loaded, which from the top of a large library is indistinguishable from gone. An edited book now holds its place and shows its new title, author and series straight away.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'KOReader finds your book again after its file changes on the server',
+        body: 'Progress sync identifies a book by a fingerprint of its file, and the plugin was reading that fingerprint out of KOReader\'s cache instead of the file on the device. Once a book\'s file changed on the server — a Calibre database rebuild, a metadata write-back, a re-import — the device kept reporting a fingerprint for a copy it no longer held, and progress stopped syncing. The plugin now works it out from the file it actually has; update the NextGen Progress Sync plugin to 4.1.23 on each device to pick this up.',
+        category: 'Sync',
+        link: { to: '/account', label: 'Manage sync & app passwords' },
+      },
+      {
+        title: 'The edit pencil no longer sits on top of a book\'s series',
+        body: 'The pencil on each book card floated over the card rather than sitting in a row of its own, and room for it was reserved by padding the "Read now" label. On a phone in Compact or Dense view there was not enough card to reserve, so the label broke across two lines and the pencil rode up into the author or series beneath the title. The two controls now share one row, and on the narrowest cards the pencil scales down and "Read now" gives way to its icon.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'A very long title or author name no longer breaks the book page on a phone',
+        body: 'The header column beside the cover is only about 217 pixels wide on a phone. A word longer than that — a German compound title, a long transliterated name, a lengthy series title — ran past the edge and made the whole book page scroll sideways. Those lines now wrap mid-word when a word cannot fit on a line by itself. Ordinary titles look exactly as they did, because wrapping still prefers to break between words.',
+        category: 'Library',
+      },
+    ],
+  },
+  {
+    version: 'v4.1.22',
+    date: '2026-07-27',
+    items: [
+      {
+        title: 'A book that cannot be converted still lands in your library',
+        body: 'If an incoming book could not be converted to your chosen format — a large PDF that ran out of time, a file Calibre chokes on, a format needing a plugin you do not have — it was dropped altogether: no entry in the library and the file gone from the ingest folder, while the log still reported success. The original file is now imported whenever a conversion fails, and a conversion that runs long ends as an ordinary failure instead of killing the import outright. Raising Ingest Timeout in CWA Settings raises the conversion limit along with it.',
+        category: 'Library',
+      },
+      {
+        title: 'The "read" mark on a cover now says Read',
+        body: 'A finished book was marked with a small unlabelled tick in the corner of its cover, which was easy to miss at a glance — particularly in the light theme. It is now a green "Read" label at the bottom-left, the same place and wording the classic view uses, and it stays large enough to see on a phone or tablet. The label follows the language you read the interface in.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'Books recorded as "ger", "fre" or "dut" show their real language',
+        body: 'A language can be written two ways in book metadata, and only the form Calibre normally writes was recognised — so a book carrying the other form, common in library-catalogue records and some EPUB files, showed "Unknown" as its language, and importing one could be refused outright. Both forms are now accepted for all twenty languages where they differ. Whether a language counts as valid also no longer depends on the language you happen to read the interface in.',
+        category: 'Library',
+        link: { to: '/languages', label: 'Browse languages' },
+      },
+      {
+        title: 'Pages no longer fail at random when the server is busy',
+        body: 'The server kept one working copy of your library and shared it across everything it was doing at once, so a page being built could lose its data the moment another page finished — or the moment a background job such as a duplicate scan, thumbnail run or metadata backup completed. It surfaced as a different-looking error every time, and grew likelier the busier the server was, which hit big libraries and shared instances hardest. Every page load and every background job now works from its own copy.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Your library keeps working when its extra fields cannot be read',
+        body: 'Book pages, the table view and both search screens ask your library for the extra fields you can add to a book in Calibre. If that lookup failed — the library mid-write, its folder moved, the definitions not there yet — those pages returned an error rather than simply leaving the extra fields out, even though the rest of the library was perfectly readable. They now load without them and note the reason in the log.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Opening your library runs one search instead of two',
+        body: 'Every visit asked the server for the first page of books, then immediately asked again at a different size and threw the first answer away. Nothing looked wrong, but on a large library that first page is the slowest query there is, and it was running twice on every load for every reader. The grid now waits until it knows how many columns it has before asking.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Book pages stop scrolling sideways on a phone',
+        body: 'Libraries catalogued with Library-of-Congress subject headings — "France -- History -- Revolution, 1789-1799 -- Fiction" and the like — carry tags wider than a phone screen, and the tag row would not break one onto a second line, so the whole book page could be dragged sideways. It hit anyone reading without an editor account, guests included, because the editing view already wrapped its tags. Long tags now wrap.',
+        category: 'Library',
+      },
+      {
+        title: 'The series line under a cover is easier to read',
+        body: 'The small series text on a book cover was given the muted grey the rest of the interface uses and then faded a second time on top of that, which took it below the contrast small text needs to stay legible. The extra fade is gone, so the line is the muted grey it was meant to be.',
+        category: 'Under the hood',
+      },
+    ],
+  },
+  {
+    version: 'v4.1.21',
+    date: '2026-07-25',
+    items: [
+      {
+        title: 'Guests can open and read books again',
+        body: 'On a server with anonymous browsing turned on, a visitor who clicked "Read" got an error page in the classic view and was bounced back to the home page in the new one — no book, no explanation. Guests can now open a book and read it with the default appearance, while signed-in readers keep their saved theme, font and position.',
+        category: 'Reading',
+      },
+      {
+        title: 'Books you email to your e-reader now keep your place',
+        body: 'If you send books with "Send to Reader" rather than downloading them, KOReader had no way to tell that the copy on your device was the one in your library, so your reading position never synced back. Emailed books are now registered the same way downloaded ones are, and progress syncs from the first page you read.',
+        category: 'Sync',
+      },
+      {
+        title: 'The quick tag box on a book page suggests tags you already use',
+        body: 'Adding a tag from a book page offered no suggestions, so it was easy to type "sci-fi" onto one book and "Sci-Fi" onto the next and end up with two tags where you meant one. The field now completes against the tags already in your library as you type.',
+        category: 'Library',
+      },
+      {
+        title: 'On a phone, the Edit button no longer covers "Read now"',
+        body: 'On a narrow screen the pencil sat on top of the button beneath it, clipping the label to "Read no…" and making it awkward to hit the one you wanted. The controls on a book cover now lay out so both stay readable and tappable.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'Your reading-progress export now identifies books properly',
+        body: 'The export that external trackers read gave out only title and author, which is ambiguous for reissues, translations and common titles, and it wrote names like "William H. Keith| Jr." with a stray bar where a comma belongs. Each exported book now carries whatever identifiers Calibre holds for it — ISBN, Goodreads, Amazon and any custom types — and author names come out as they are written.',
+        category: 'Sync',
+      },
+      {
+        title: 'Search engines are told to stay out of your library',
+        body: 'The address crawlers check for a crawling policy pointed at a file that had never existed, so every install answered "not found" and a public instance was free to be indexed, book pages included. Every install now serves a real policy asking well-behaved crawlers to keep out.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Firefox no longer draws permanent scrollbars down the page',
+        body: 'Firefox 153 changed how it treats one of the scrollbar rules the app was using, and the effect landed the day people updated: bars that used to fade away became fixed, always on, and squeezed the content beside them. Both interfaces now describe scrollbars the standard way, so Firefox goes back to its own fading bars.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'The home-screen icon on iPhone and iPad is the app icon again',
+        body: 'Adding the library to an iOS home screen gave you a thumbnail of whichever page you happened to be on, because every page offered iOS an icon file it cannot use there. The correctly sized icon had been sitting unused in the app the whole time; it is now what iOS picks up, on the new interface and behind a reverse proxy on a sub-path alike.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'When highlight sync fails, the server now says why',
+        body: 'KOReader tells you "Server push failed" and nothing more, and the server was writing nothing at all — a rejected push, a book it could not match and a highlight it declined to store all left the log empty, and two of those even answered "success". Every highlight sync now leaves a line naming the book and what happened to it, so the answer is in your container logs.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Russian is now completely translated',
+        body: 'One link added to the user menu in the last release was the only English text left in an otherwise fully Russian interface. Russian is now the one language in the app with every string translated and nothing falling back to English.',
+        category: 'Under the hood',
+        link: { to: '/account', label: 'Open account settings' },
+      },
+    ],
+  },
+  {
+    version: 'v4.1.20',
+    date: '2026-07-24',
+    items: [
+      {
+        title: 'A dropped request no longer signs you out',
+        body: 'Clicking between shelves could spin and then land you on the sign-in screen, and signing back in did not hold for long — "remember me" included. Any request that failed to reach the server was taken as proof your session had expired, and the new interface then ended it for real, so one dropped request on a busy or slow server logged you out for good. It now checks whether you are still signed in before acting, and a request that simply did not get through is reported as an error.',
+        category: 'Account',
+      },
+      {
+        title: 'Star ratings can be set again on the edit page',
+        body: 'Clicking a star did nothing on an unrated book and wiped the rating on a book that already had one, so there was no way to rate a book from the editor at all. Clicking now sets the rating you aimed at, half-stars included, and it saves with the rest of the form. The row no longer shifts sideways as the rating changes, either.',
+        category: 'Library',
+      },
+      {
+        title: 'Faster startup on large libraries',
+        body: 'On a big library the container could sit for several minutes on boot before the app came up: the startup step that locates your library and settings database walked every file under /config and /calibre-library, book folders included. It now checks the usual location first and only falls back to a full scan when a database is not where it is expected, so most installs boot in seconds.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Russian and Brazilian Portuguese now cover the new interface',
+        body: 'Parts of the new interface still fell back to English for both languages — the cover picker, smart shelves, search filters, the sign-in screen and the duplicate-scan controls. Those are now translated: 106 strings for Brazilian Portuguese, plus the duplicate-scan controls and annotation-sync labels for Russian. The Brazilian Portuguese smart-shelf button now reads "estante inteligente" to match the word used for shelves elsewhere. Pick your language in your account settings.',
+        category: 'Under the hood',
+        link: { to: '/account', label: 'Open account settings' },
+      },
+      {
+        title: 'The classic interface has a way to support the project',
+        body: 'There was no link anywhere in the classic interface — only the new one had it — so anyone who wanted to chip in had to go looking. There is now a "Support Calibre-Web NextGen" entry in the user menu, in both the default and caliBlur themes.',
+        category: 'Account',
+      },
+    ],
+  },
+  {
+    version: 'v4.1.19',
+    date: '2026-07-21',
+    items: [
+      {
+        title: 'Guests can browse again without signing in',
+        body: 'With anonymous browsing switched on, visitors were still met by a sign-in screen in the new interface and could not reach the library at all. Guests now land straight in the library, and the account menu offers them a Sign in link instead of a sign-out and an account page they could not open. Servers without anonymous browsing still require a login, exactly as before.',
+        category: 'Account',
+      },
+      {
+        title: 'KOReader highlight sync is fast again, and no longer reports a failure it did not have',
+        body: 'If you send Kobo annotations on to Hardcover, every highlight was pushed while your reader waited — around ten seconds each, during which the whole server stopped answering anyone. Books with a few highlights ran past the reader plugin\'s time limit and showed "Server push failed" for a sync that had in fact been saved. Highlights are now saved and confirmed to your device immediately, with the Hardcover half handled in the background.',
+        category: 'Sync',
+      },
+      {
+        title: 'Kobo sync no longer un-downloads books from a smart shelf',
+        body: 'If you sync only selected shelves and one of them is a smart shelf, a book already on your reader could come back with the download arrow on it, and re-downloading it lost your highlights and annotations. It happened when the library database was mid-rewrite — routine during an automatic ingest — and a few books were misread as no longer being on the shelf. Shelf membership is now read in a way that does not depend on that timing.',
+        category: 'Sync',
+        link: { to: '/shelves', label: 'Open your shelves' },
+      },
+      {
+        title: 'Smart shelves now have the same Kobo sync controls as ordinary ones',
+        body: 'Marking a smart shelf for Kobo sync meant opening the rule editor and re-saving the whole shelf; the "Enable Kobo sync" button that ordinary shelves have was missing. It is now on the smart-shelf page next to Edit and Duplicate, and appears only when your server actually supports it. The page also warns you, as ordinary shelves already did, when your account is still set to sync your whole library — which quietly makes the mark do nothing.',
+        category: 'Sync',
+        link: { to: '/shelves', label: 'Open your shelves' },
+      },
+      {
+        title: 'You can start a duplicate scan from the new interface',
+        body: 'The Duplicates page had no way to start a scan: the button lived on the classic page, and the "a full scan is needed" notice pointed at a settings page that has no such button. There is now a "Scan for duplicates" button that runs the scan in the background and tells you when it is queued. The Admin panel\'s Duplicate Books row now opens the duplicate-detection settings — matching rules, scan schedule, automatic resolution — instead of repeating the sidebar link.',
+        category: 'Library',
+        link: { to: '/duplicates', label: 'Review duplicates' },
+      },
+      {
+        title: 'Russian, Ukrainian, Greek and Japanese libraries sort correctly again',
+        body: 'A recent fix that ignores accents when sorting was applying itself to every alphabet, so Й and И, Ї and І, ά and α, and が and か each collapsed into one letter in the book list, the A–Z filter and OPDS feeds. Accent folding is now limited to Latin text, and the other alphabets keep their own letters.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'Open tabs no longer poll the server all day',
+        body: 'Any page left open kept asking whether duplicate books had been found — roughly 1,400 requests an hour per tab on a library where nothing was happening, filling reverse-proxy logs for no reason. The check now runs on page load, when you return to a tab, and while a scan is genuinely under way, then stops. The duplicates badge and its notification still appear on their own when a scan finishes.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Faster container startup',
+        body: 'Every boot ran a Calibre installation step on a container that already had Calibre in it — about twelve seconds of a one-minute startup on the hardware where this was reported. The binaries were always in the image; the shortcuts the startup check looks for were not, so the check failed and the install ran again. Those are now built in, and the step finishes in well under a second.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Brazilian Portuguese covers the new interface',
+        body: 'Around 120 strings added in recent releases had no pt-BR translation yet, so Brazilian Portuguese readers saw them in English — reading progress, the cover picker, the account and profile actions, and most task and error messages. All of them are now translated, along with corrections to some existing wording. Pick your language in your account settings.',
+        category: 'Under the hood',
+        link: { to: '/account', label: 'Open account settings' },
+      },
+    ],
+  },
+  {
+    version: 'v4.1.18',
+    date: '2026-07-20',
+    items: [
+      {
+        title: 'Marking a shelf for Kobo sync now actually syncs that shelf',
+        body: 'Marking a shelf for Kobo sync did nothing on its own, and nothing said why: your account also has to be set to sync only selected shelves. The shelf page now says so where you make the mark, with a one-click switch. Turning that setting on also correctly tells the reader to let go of the books that are not on a selected shelf — they leave the device and stay in your library here.',
+        category: 'Sync',
+        link: { to: '/shelves', label: 'Open your shelves' },
+      },
+      {
+        title: 'Export your KOReader reading progress',
+        body: 'A new read-only endpoint returns every book you have reading progress for — title, authors, percentage, and when you started and last read it — so you can feed it into another service such as a media tracker. Call GET /kosync/export with your username and an app password, the same way the other KOReader sync endpoints authenticate. It only ever returns your own progress.',
+        category: 'Sync',
+        link: { to: '/account', label: 'Manage sync & app passwords' },
+      },
+      {
+        title: 'Book covers keep their edges',
+        body: 'A cover whose own artwork happens to match your theme background used to lose its outline and look like it was floating loose on the page. Every cover now carries a thin themed outline — in the library grid, on the book page, in the Discover and author strips, in the table view, and in the duplicate list.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'An error on one page no longer blanks the app',
+        body: 'If something went wrong while a page was drawing — a smart shelf that would not open, a reader whose files could not be fetched after an upgrade — the screen went white with no message and no way back. That is now caught and shown as a short "Something went wrong" screen with Reload and Back to library, plus the technical detail if you want it for a bug report. Navigating away clears it.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Changing a Kobo sync setting from the user list takes effect',
+        body: 'Admins can switch a user to "sync only selected shelves" from the user table as well as from that user\'s own settings page, but only the settings page told the reader to drop the collections it should no longer sync. Both routes now behave the same, for one user or several at once, and a save that fails says so instead of reporting success.',
+        category: 'Admin',
+        link: { to: '/admin', label: 'Open Admin' },
+      },
+      {
+        title: 'Russian is complete again',
+        body: 'A dozen strings added in recent releases had no Russian yet, so Russian readers saw them in English — the account and Kobo shelf-sync settings, the format picker and converter, and the error screen among them. All of them now read in Russian.',
+        category: 'Under the hood',
+        link: { to: '/account', label: 'Open account settings' },
+      },
+      {
+        title: 'Startup logs account for every second',
+        body: 'If your container took a long time to come up, the timestamped logs showed unexplained gaps because two startup steps never announced themselves — you could not tell whether a step was running slowly or had not started. The library-mount step and the web server now both log as they begin, so a slow boot points at a named step.',
+        category: 'Under the hood',
+      },
+    ],
+  },
+  {
+    version: 'v4.1.17',
+    date: '2026-07-19',
+    items: [
+      {
+        title: 'See which series a book belongs to from the shelf',
+        body: 'Book cards in the library, in search results, and on shelves now show the series and position under the title and author, so “Dune #2” reads at a glance instead of needing the book opened. Books outside a series look exactly as before.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'The library remembers how you like it sorted',
+        body: 'Changing the Library sort or the Unread/Read filter used to snap back to the default on the next page load. Your choice is now kept in the browser and restored when you come back. Series, author, and other scoped views keep their own natural order.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'Book card actions are reachable on a tablet',
+        body: 'On iPads and other touch devices, removing a book from a shelf and quick edit were hidden behind a hover that never happens, and the Read now buttons sat at different heights depending on title length. The actions are now always visible on touch hardware and line up in a straight bottom row. Desktop keeps the uncluttered hover treatment, with keyboard focus revealing the same actions.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'Converting a book offers the formats that actually work',
+        body: 'The convert control on the book edit page was a free-text box, so a typo or an unsupported target failed after the job started. It now reads “Convert from EPUB to MOBI” with two dropdowns: sources are limited to what your converter can read, and the target list leaves out the format you are converting from.',
+        category: 'Library',
+      },
+      {
+        title: 'The duplicate-scan notice can be dismissed for good',
+        body: 'Dismissing the one-time “run a full duplicate scan” notice returned a server error on a standard container and the notice came straight back, because the app recorded the dismissal somewhere it is not allowed to write. It is now stored on your config volume like other per-user settings, so it stays dismissed across restarts and upgrades.',
+        category: 'Admin',
+        link: { to: '/duplicates', label: 'Review duplicates' },
+      },
+      {
+        title: 'The container starts faster and writes less to disk',
+        body: 'Every boot re-set ownership across the whole application tree — about 1,800 files — costing a few seconds to half a minute, and on some storage back-ends copying all of them into the container’s writable layer. Startup now touches only the handful of folders the app actually writes to.',
+        category: 'Under the hood',
+      },
+    ],
+  },
+  {
+    version: 'v4.1.16',
+    date: '2026-07-17',
+    items: [
+      {
+        title: 'Support CWNG without hunting for a link',
+        body: 'The app can now show occasional project announcements in its top banner, starting with a Ko-fi support message. Selecting the message opens Ko-fi and dismisses it, the choice is remembered, and a permanent Support on Ko-fi link now lives in the Help menu.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Install the current KOReader sync plugin from the release',
+        body: 'GitHub releases stopped including the ready-to-install cwasync.koplugin.zip after v4.1.11, even as highlight and deletion-sync fixes moved forward. The archive is back for v4.1.16 and carries the current plugin version.',
+        category: 'Sync',
+      },
+      {
+        title: 'More of the interface speaks Russian and Brazilian Portuguese',
+        body: 'Russian now covers its last 48 English fallbacks, including tag renaming, smart-shelf errors, page errors, and the Hardcover token-file notice. Brazilian Portuguese adds about 150 translations across the reader, shelves, and admin screens and corrects four misleading messages.',
+        category: 'Under the hood',
+        link: { to: '/account', label: 'Open account settings' },
+      },
+    ],
+  },
+  {
+    version: 'v4.1.15',
+    date: '2026-07-17',
+    items: [
+      {
+        title: 'Changing a cover no longer freezes the server for everyone',
+        body: 'Opening the cover picker on one book used to make every other page hang for as long as the slowest metadata source took to answer — up to about twelve seconds — and the Search metadata button on the edit page did the same. Cover and metadata searches now run without holding up anyone else, and the search itself is no slower.',
+        category: 'Library',
+      },
+      {
+        title: 'Books with several authors are readable again',
+        body: 'Authors were joined with a comma, but a name can contain a comma itself, so two authors ran together as “Dumas, Alexandre, Maquet, Auguste” with no way to tell where one person ended. Authors are now separated with “&”, matching the classic interface, Calibre, and the edit box. Tags, languages, and publishers still use commas.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'Your library stays your library after saving a default view',
+        body: 'Saving a default view used to replace the library home with the Advanced search form, retitle the page, and hide the library heading and Discover strip. The library now simply shows the books your default view selects, with a note saying so and a link to show all books again.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'New accounts start with the theme you chose',
+        body: 'Whichever theme an admin picked under Admin → Theme, some new accounts still started on Dark — self-registered accounts on upgraded servers, and every account created by OAuth, LDAP import, or an external login. All seven ways an account can be created now use the theme you configured.',
+        category: 'Admin',
+        link: { to: '/admin', label: 'Open Admin' },
+      },
+      {
+        title: 'Automatic duplicate resolution respects your cooldown',
+        body: 'Setting a cooldown between automatic resolutions stopped duplicate resolution from running at all, and the log counted the wait upward instead of down. Servers east of UTC saw the opposite — the cooldown was ignored entirely. The cooldown you type is now the one that is used, and your existing resolution history is untouched.',
+        category: 'Admin',
+        link: { to: '/duplicates', label: 'Review duplicates' },
+      },
+      {
+        title: 'KOReader offers the current sync plugin again',
+        body: 'Updating the plugin from inside KOReader kept offering the version from 13 July, so three shipped fixes — highlights and notes syncing into your library, highlight deletions reaching the server, and a guard against a device deleting highlights it never had — never arrived on the device. The current plugin is published again, and publishing it is no longer a manual step. Downloading it from your own server’s KOReader page always gave you the current copy.',
+        category: 'Sync',
+      },
+      {
+        title: 'Faster container startup on large libraries',
+        body: 'Every start walked your whole Calibre library twice to set permissions, and re-walked a folder inside /config that was already covered. Each folder is now visited once, which shortens startup the most on large libraries.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'Russian reading progress reads correctly aloud',
+        body: 'Screen readers announced reading progress in Russian as “Прочитано: 45% r”, with a stray letter left over from the English wording. It only ever affected people using a screen reader, since the text is spoken rather than shown. Brazilian Portuguese was already correct.',
+        category: 'Under the hood',
+      },
+    ],
+  },
+  {
+    version: 'v4.1.14',
+    date: '2026-07-16',
+    items: [
+      {
+        title: 'Hide a book without hiding it from everyone',
+        body: 'You can now hide a book from your own new-interface library without deleting it or changing what anyone else sees. Use Hide beside Delete on a book, then turn on Show hidden books in View settings whenever you want it back; admins can disable the feature with Allow users to hide books.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'Signing in takes you where you meant to go',
+        body: 'A sign-in from the new interface now returns to the page you requested instead of ending at a “page doesn’t exist” screen. With no destination, password and magic-link sign-ins open the library, while unsafe links to another site are rejected.',
+        category: 'Account',
+      },
+      {
+        title: 'KOReader highlights stay safe across devices',
+        body: 'A second KOReader device no longer erases highlights made on the first, and a highlight you deliberately delete now disappears from Calibre-Web NextGen too. The book page also shows KOReader progress when the book already had a read/unread record; update the bundled Progress Sync plugin for device-side highlight deletion.',
+        category: 'Sync',
+      },
+      {
+        title: 'One clear switch for Hardcover sync',
+        body: 'Hardcover setup now has one server-wide switch for reading progress and scheduled ID fetching, with correct environment-variable and secret-file guidance. Existing enabled setups stay enabled, and startup logs explain the configuration sources without exposing the token.',
+        category: 'Admin',
+        link: { to: '/admin', label: 'Open Admin' },
+      },
+      {
+        title: 'Choose the theme new accounts start with',
+        body: 'The Admin theme picker now really sets the default for new accounts and offers System, Light, Dark, Sepia, High contrast, and Midnight. Your own theme remains a personal choice under Account → Theme.',
+        category: 'Admin',
+        link: { to: '/admin', label: 'Open Admin' },
+      },
+      {
+        title: 'Moving-date smart shelves work in both interfaces',
+        body: 'The classic smart-shelf editor now offers working “in the past N days” rules for Publication Date and Date Added. Both editors share the same field and operator definitions, so their choices can no longer drift apart.',
+        category: 'Library',
+        link: { to: '/magic', label: 'Smart shelves' },
+      },
+      {
+        title: 'Rename tags where you browse them',
+        body: 'Editors can now rename a tag from its new-interface page, and the corrected name updates every linked book. Author, series, tag, publisher, and language pages also put the real entity name in the browser tab instead of leaving a loading placeholder there.',
+        category: 'Library',
+        link: { to: '/tags', label: 'Browse tags' },
+      },
+      {
+        title: 'The classic and new interfaces agree more often',
+        body: 'Classic catalog read checkboxes now match book details, dismissing the “Try the new UI” banner stays dismissed after updates, and advanced settings say up front when they open in the classic view. These small handoffs should now feel intentional instead of surprising.',
+        category: 'Account',
+      },
+      {
+        title: 'Signing out respects your interface choice',
+        body: 'A browser that prefers the new interface now returns to its new-interface login page after sign-out instead of unexpectedly switching to the classic login. New browsers, disabled-SPA servers, non-browser clients, and reverse-proxy subpaths keep their existing behavior.',
+        category: 'Account',
+      },
+      {
+        title: 'More of the interface speaks Russian and Brazilian Portuguese',
+        body: 'New book actions, upload feedback, hide/archive states, smart-shelf dates, themes, and accessibility announcements now have broader Russian and Brazilian Portuguese coverage. The translation pipeline also stops unreviewed fuzzy guesses from appearing complete and then falling back to English at runtime.',
+        category: 'Under the hood',
+        link: { to: '/account', label: 'Open account settings' },
+      },
+      {
+        title: 'Translated catalogs stay useful in very large libraries',
+        body: 'Entity-page prompts and search labels now follow the signed-in language consistently, rather than leaking route names or the browser’s locale. Most-downloaded lists also keep loading when a library is large enough to exceed SQLite’s single-query parameter limit.',
+        category: 'Under the hood',
+      },
+    ],
+  },
+  {
+    version: 'v4.1.13',
+    date: '2026-07-14',
+    items: [
+      {
+        title: 'Reloading metadata no longer renames your books',
+        body: 'Reload metadata now reads PDF, FB2, comic, audio, EPUB, and KEPUB files, not just EPUBs, and applies only the details a file actually contains. A book whose file has no title or author keeps the title and authors you curated instead of being renamed after its filename, and editors can run it from the new book page. Uploading a PDF also picks up the author recorded inside the file.',
+        category: 'Library',
+      },
+      {
+        title: 'Your KOReader highlights come back to the library',
+        body: 'Highlights and notes you make in KOReader can now sync into Calibre-Web NextGen and appear in the Highlights list on each book’s page. They survive edits from more than one device, so notes made on your phone and your e-reader don’t overwrite each other.',
+        category: 'Sync',
+      },
+      {
+        title: 'Two more places to find book metadata',
+        body: 'Metadata search can now pull results from Goodreads and bol.com once you turn on their best-effort providers, which helps for English and Dutch books. Both are off by default and need no API key; if either site blocks a request, your other enabled sources keep working.',
+        category: 'Library',
+      },
+      {
+        title: 'Set a default view for your library',
+        body: 'If you always want the same starting filter — hiding comics by tag, say — you can now save any advanced search as your library’s default view. The choice follows you across devices, with a one-click way to clear it.',
+        category: 'Library',
+        link: { to: '/search', label: 'Open search' },
+      },
+      {
+        title: 'See when each book was added and last changed',
+        body: 'Book details and the sortable table now show when a book was added to your library and when its metadata last changed, restoring information that was only visible in the classic interface.',
+        category: 'Library',
+        link: { to: '/table', label: 'Open Table view' },
+      },
+      {
+        title: 'Fix a book title without leaving the table',
+        body: 'Editors can now correct a book’s title directly in the sortable table, with keyboard-friendly Save and Cancel controls. Viewers still see a read-only table.',
+        category: 'Library',
+        link: { to: '/table', label: 'Open Table view' },
+      },
+      {
+        title: 'Your reading layout follows you everywhere',
+        body: 'The new in-browser reader now keeps your font, text size, margins, line height, and page theme with your account, so your preferred layout carries between browsers and between the classic and new interfaces. Changing one setting no longer wipes the others, and the appearance panel works with touch and keyboard on phones and desktops.',
+        category: 'Reading',
+      },
+      {
+        title: 'Load your grid the way you like it',
+        body: 'Book grids can now load a set number of complete rows at any cover density, Discover honors the random-book count your server sets, and on touch screens the Read now action lines up along the bottom of each card.',
+        category: 'Library',
+        link: { to: '/', label: 'Open your library' },
+      },
+      {
+        title: 'Build moving-date smart shelves in the new interface',
+        body: 'The new interface’s smart-shelf rule builder now offers Publication Date and Date Added fields with day-based operators, so a shelf like “added in the last 30 days” keeps itself up to date. This was previously only possible in the classic builder.',
+        category: 'Library',
+        link: { to: '/shelves', label: 'Open your shelves' },
+      },
+      {
+        title: 'Hardcover reports its status correctly',
+        body: 'The Fetch Metadata Keys panel now shows Hardcover as Configured when its token comes from an environment variable or a secret file, instead of looking unset. Hardcover auto-fetch also records each run on the Stats & Activity page, which had been staying blank even though the work finished.',
+        category: 'Under the hood',
+      },
+      {
+        title: 'The favorite star updates the moment you click',
+        body: 'On the classic book page, the favorite star now fills or empties as soon as you click it, instead of waiting for the page to reload.',
+        category: 'Library',
+      },
+    ],
+  },
+  {
     version: 'v4.1.12',
     date: '2026-07-13',
     items: [

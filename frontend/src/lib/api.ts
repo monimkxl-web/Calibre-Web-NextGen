@@ -41,6 +41,11 @@ export interface ServerFeatures {
   public_registration: boolean;
   anon_browse: boolean;
   kobo_sync: boolean;
+  /** #870 — the admin's "Sync Magic Shelves to Kobo" setting. A smart shelf's
+   *  per-shelf mark is inert while this is off, so the SPA only offers the
+   *  toggle when it can actually do something. Absent on older servers →
+   *  treat as off. */
+  kobo_sync_magic_shelves?: boolean;
 }
 
 export interface Me {
@@ -63,6 +68,11 @@ export interface Me {
    *  classic profile-pictures panel, or null when the user has none. Absent on
    *  older servers → treat as null (falls back to the neutral glyph). */
   avatar?: string | null;
+  /** #866 — the account's "Sync only selected shelves to Kobo" setting. The
+   *  shelf page warns when a shelf is marked for Kobo sync while this is off,
+   *  because the mark does nothing until it is on. Absent on older servers →
+   *  stay quiet rather than warn wrongly. */
+  kobo_only_shelves_sync?: boolean;
   features?: ServerFeatures;
   instance_name?: string;
   display?: {
@@ -90,6 +100,8 @@ export interface Book {
   last_modified?: string | null;
   read?: boolean;
   archived?: boolean;
+  /** Personal-library declutter state. Present on list items from current servers. */
+  hidden?: boolean;
 }
 
 export interface BookFormat {
@@ -161,6 +173,13 @@ export interface BookDetail {
    *  ISO date, or null when not synced or for progress that predates
    *  this field. */
   kosync_progress_created_at: string | null;
+  /** Allowed conversion source/target formats for this book, derived from the
+   *  configured converters and formats already present (mirror of the legacy
+   *  edit page). Absent on older servers → no conversion UI. */
+  convert_options?: {
+    sources: string[];
+    targets: string[];
+  };
 }
 
 export interface BooksPage {
@@ -288,10 +307,34 @@ export interface BookMetadata {
    *  (calibre's year-101 DEFAULT_PUBDATE sentinel). Editable in the SPA (#689). */
   pubdate: string;
   identifiers: { type: string; val: string }[];
+  /** User-defined calibre columns (#pages, #status, …), editable since #997.
+   *  `value` is always the string the server parses back — '' is "no value",
+   *  bool is 'True'/'False', datetime is YYYY-MM-DD, rating is 0-5 half-stars,
+   *  and a multi-value column is comma-joined. */
+  custom_columns?: EditableCustomColumn[];
   errors?: Record<string, string>;
 }
 
-export type MetadataUpdate = Partial<Omit<BookMetadata, 'id' | 'errors'>>;
+export interface EditableCustomColumn {
+  id: number;
+  /** The key to POST this column back under, e.g. 'custom_column_7'. Built
+   *  server-side so the client never has to know the naming rule. */
+  key: string;
+  label: string;
+  name: string;
+  /** text | comments | int | float | bool | datetime | rating | enumeration */
+  datatype: string;
+  is_multiple: boolean;
+  value: string;
+  /** Allowed values, enumeration columns only. */
+  enum_values?: string[];
+}
+
+/** Custom columns are sent flat, keyed as the server expects (`custom_column_7`),
+ *  not as the definition list the GET returns. */
+export type MetadataUpdate = Partial<Omit<BookMetadata, 'id' | 'errors' | 'custom_columns'>> & {
+  [key: `custom_column_${number}`]: string;
+};
 
 export interface UploadResult {
   queued: string[];
@@ -379,6 +422,113 @@ function isProtected(options?: ApiRequestOptions): boolean {
   return options?.auth !== 'public';
 }
 
+let _sessionProbeInFlight: Promise<boolean> | null = null;
+
+/** Whether this browser has held a real (non-anonymous) session since the app
+ * booted. Only a session that once existed can be lost, and the remedy for a
+ * lost one (navigating to /logout) is destructive — so it must never be spent
+ * on a visitor who simply never signed in. */
+let _heldAuthenticatedSession = false;
+
+/** Record who the server says we are, from any /auth/me read.
+ *
+ * #1074: with anonymous browsing on, a guest is a legitimate steady state, not
+ * a failure. The reader asks for a bookmark and reader settings, both of which
+ * answer 401 for a guest by design — and the probe below then found `anonymous`
+ * on /me and reported the session gone, so opening any book navigated the guest
+ * straight to /logout. Knowing whether we ever held a session is what separates
+ * "signed out underneath us" from "was never signed in". */
+export function noteSessionIdentity(isAnonymous: boolean): void {
+  if (!isAnonymous) _heldAuthenticatedSession = true;
+}
+
+/** Ask the one endpoint that can answer "is this browser still signed in?"
+ * authoritatively, and treat anything less than a positive answer as "still
+ * signed in".
+ *
+ * Every other signal we have is circumstantial: a 401 can come from a route's
+ * own permission check, and a redirect-to-HTML can come from an intermediary
+ * having a bad minute. Acting on circumstantial evidence is expensive here,
+ * because the remedy (navigating to /logout) DESTROYS the session server-side —
+ * cps/logout.py::cleanup_local_logout deletes the User_Sessions row and clears
+ * the remember-me cookie. A false positive therefore does not merely show a
+ * login screen, it signs the user out for real and no retry can recover it.
+ *
+ * Single-flight: a server that just dropped one request is usually dropping the
+ * several others the page had in flight, and answering each of them with its own
+ * probe would aim a burst at the exact server that is already struggling. Only
+ * the in-flight promise is shared, never a settled result — the session's state
+ * is not ours to cache. */
+function sessionIsGone(): Promise<boolean> {
+  if (!_sessionProbeInFlight) {
+    _sessionProbeInFlight = probeSession().finally(() => {
+      _sessionProbeInFlight = null;
+    });
+  }
+  return _sessionProbeInFlight;
+}
+
+/** `redirect: 'manual'` is load-bearing. An expired external-auth session (#824,
+ * Authelia) answers with a cross-origin redirect to the IdP; following it would
+ * trip CORS and reject this probe with a TypeError, which is indistinguishable
+ * from "the server is unreachable". Not following it turns that same case into
+ * an inspectable opaqueredirect, so #824 stays detected while a genuine
+ * transport fault stays a transport fault. */
+/** Long enough that a merely slow server still gets to answer, short enough that
+ * a hung one doesn't hold the caller's promise open. A degraded server is the
+ * condition this code runs in, so an unbounded probe would leave the request that
+ * triggered it never settling — the UI would spin instead of reporting an error,
+ * which is a worse version of the symptom being fixed. */
+const SESSION_PROBE_TIMEOUT_MS = 5000;
+
+async function probeSession(): Promise<boolean> {
+  let probe: Response;
+  // AbortController rather than AbortSignal.timeout(): this ships to whatever
+  // browser the reader already has, and Safari only grew the latter in 16.
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), SESSION_PROBE_TIMEOUT_MS);
+  try {
+    probe = await fetch(apiUrl('/api/v1/auth/me'), {
+      credentials: 'include',
+      redirect: 'manual',
+      signal: abort.signal,
+    });
+  } catch {
+    // The probe could not reach the server, or ran out of time. That is evidence
+    // about the network, not about the session — fail safe and keep the session.
+    return false;
+  } finally {
+    // Must clear on the success path too: the signal stays live until it fires,
+    // and aborting after the headers arrive would tear down the body read below.
+    clearTimeout(timer);
+  }
+  // An intermediary is intercepting authenticated requests, or the app says
+  // outright that nobody is signed in.
+  if (probe.type === 'opaqueredirect' || probe.status === 401) return true;
+  // Any other status is an intermediary talking, not this endpoint — its own
+  // contract is 200 or 401. A proxy answering 403 or 5xx for a moment is exactly
+  // the ambiguous evidence this function exists to stop acting on, so it is not
+  // treated as proof. The user is not stranded by that: a reload re-runs the
+  // public useMe(), which renders the login tree when the session really is gone.
+  if (!probe.ok) return false;
+  try {
+    // With anonymous browsing on, a lost session doesn't 401 — /me answers for
+    // the Guest row instead (#1023), so `role.anonymous` is the discriminator.
+    const me = await probe.json() as { role?: { anonymous?: boolean } };
+    if (!me.role?.anonymous) {
+      _heldAuthenticatedSession = true;
+      return false;
+    }
+    // Anonymous now. That is a LOSS only if there was a session to lose (#1074):
+    // a guest who never signed in is in their normal state, and logging them out
+    // would bounce them off the page they just opened. A session that really did
+    // expire is still caught, because its bootstrap /me was authenticated.
+    return _heldAuthenticatedSession;
+  } catch {
+    return false;
+  }
+}
+
 async function classifiedFetch(
   path: string,
   init: RequestInit,
@@ -388,7 +538,14 @@ async function classifiedFetch(
   try {
     response = await fetch(apiUrl(path), init);
   } catch (error) {
-    if (isProtected(options) && error instanceof TypeError) {
+    // A rejected fetch is a TRANSPORT failure — connection reset, read timeout,
+    // DNS, offline, or a CORS-blocked redirect. None of those are proof that the
+    // session ended, so confirm before spending the destructive remedy. This is
+    // #1067: on a NAS that occasionally drops a request, treating every dropped
+    // request as an expired session signed people out mid-browse, and because
+    // /logout deletes the session server-side, "remember me" could not bring
+    // them back.
+    if (isProtected(options) && error instanceof TypeError && await sessionIsGone()) {
       navigateToLogout();
       throw new AuthTransitionError();
     }
@@ -403,7 +560,8 @@ async function classifiedFetch(
       && (response.type === 'opaqueredirect'
         || response.status === 302
         || response.status === 401
-        || redirectedToHtml)) {
+        || redirectedToHtml)
+      && await sessionIsGone()) {
     navigateToLogout();
     throw new AuthTransitionError();
   }

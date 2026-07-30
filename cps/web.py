@@ -44,6 +44,7 @@ from .pagination import Pagination
 from .redirect import get_redirect_location
 from .cw_babel import get_available_locale
 from .usermanagement import login_required_if_no_ano
+from .ui_themes import config_theme_code
 from .kobo_sync_status import remove_synced_book
 from . import magic_shelf
 from .render_template import render_title_template
@@ -1329,7 +1330,7 @@ def index(page):
     # to the new UI rather than silently reverting (and re-nagging). Same
     # web-index-only scope; the helper also gates on SPA available + accepts HTML.
     if spa.classic_index_redirects_to_spa():
-        return redirect(url_for("spa.spa_shell"))
+        return redirect(spa.spa_shell_url())
 
     return render_books_list("newest", sort_param, 1, page)
 
@@ -1394,29 +1395,6 @@ def preview_magic_shelf():
     except Exception as e:
         log.error(f"Error in preview_magic_shelf: {e}")
         return jsonify({"success": False, "message": _("Invalid request")}), 400
-
-
-def _build_custom_columns_json():
-    """Return a list of queryable custom columns for the magic shelf rule builder."""
-    try:
-        cc_list = calibre_db.session.query(db.CustomColumns).filter(
-            db.CustomColumns.datatype.notin_(db.cc_exceptions),
-            db.CustomColumns.mark_for_delete == False  # noqa: E712
-        ).order_by(db.CustomColumns.name).all()
-    except Exception:
-        log.error("Failed to query custom columns for magic shelf rule builder", exc_info=True)
-        return []
-
-    result = []
-    for cc in cc_list:
-        entry = {'id': cc.id, 'label': cc.name, 'datatype': cc.datatype}
-        if cc.datatype == 'enumeration':
-            try:
-                entry['enum_values'] = cc.get_display_dict().get('enum_values', [])
-            except Exception:
-                entry['enum_values'] = []
-        result.append(entry)
-    return result
 
 
 @web.route("/magicshelf", methods=["GET", "POST"])
@@ -1513,19 +1491,6 @@ def create_magic_shelf():
             ub.session.rollback()
             return jsonify({"success": False, "message": _("Error creating shelf")}), 500
     
-    # For GET request, render the creation form
-    # Fetch available languages for the dropdown
-    languages = calibre_db.session.query(db.Languages).all()
-    language_map = {}
-    for lang in languages:
-        try:
-            lang_name = isoLanguages.get_language_name(get_locale(), lang.lang_code)
-            language_map[lang.lang_code] = lang_name
-        except:
-            language_map[lang.lang_code] = lang.lang_code
-
-    custom_columns_json = _build_custom_columns_json()  # list, serialized by tojson in template
-
     return render_title_template('magic_shelf_edit.html',
                                  title=_("Create Magic Shelf"),
                                  page="magic_shelf_create",
@@ -1533,8 +1498,7 @@ def create_magic_shelf():
                                  opds_expose_checked=False,
                                  kobo_magic_sync_enabled=bool(config.config_kobo_sync_magic_shelves),
                                  allowed_icons=ALLOWED_ICONS,
-                                 languages=language_map,
-                                 custom_columns=custom_columns_json)
+                                 rule_schema=magic_shelf.build_rule_schema_for_locale(get_locale()))
 
 
 @web.route("/magicshelf/<int:shelf_id>/edit", methods=["GET", "POST"])
@@ -1601,7 +1565,12 @@ def edit_magic_shelf(shelf_id):
             icon = '🪄'
         
         try:
-            shelf.name = name
+            # System-shelf names are canonical template identity. The SPA API
+            # returns request-local display text, so persisting its submitted
+            # name would rename the template into the active locale and break
+            # matching, hiding, and future translation (#886).
+            if not getattr(shelf, "is_system", False):
+                shelf.name = name
             shelf.rules = rules
             shelf.icon = icon
             shelf.kobo_sync = kobo_sync
@@ -1649,18 +1618,6 @@ def edit_magic_shelf(shelf_id):
             return jsonify({"success": False, "message": _("Error updating shelf")}), 500
 
     # For GET request, render the edit form
-    # Fetch available languages for the dropdown
-    languages = calibre_db.session.query(db.Languages).all()
-    language_map = {}
-    for lang in languages:
-        try:
-            lang_name = isoLanguages.get_language_name(get_locale(), lang.lang_code)
-            language_map[lang.lang_code] = lang_name
-        except:
-            language_map[lang.lang_code] = lang.lang_code
-
-    custom_columns_json = _build_custom_columns_json()  # list, serialized by tojson in template
-
     return render_title_template('magic_shelf_edit.html',
                                  shelf=shelf,
                                  title=_("Edit Magic Shelf"),
@@ -1669,8 +1626,7 @@ def edit_magic_shelf(shelf_id):
                                  opds_expose_checked=opds_expose_checked,
                                  kobo_magic_sync_enabled=bool(config.config_kobo_sync_magic_shelves),
                                  allowed_icons=ALLOWED_ICONS,
-                                 languages=language_map,
-                                 custom_columns=custom_columns_json)
+                                 rule_schema=magic_shelf.build_rule_schema_for_locale(get_locale()))
 
 
 @web.route("/magicshelf/<int:shelf_id>/duplicate", methods=["POST"])
@@ -2225,7 +2181,25 @@ def get_series_cover(series_id, resolution=None):
 
 @web.route("/robots.txt")
 def get_robots():
+    """Serve the crawl policy, preferring an admin-supplied one.
+
+    This route is inherited from janeczku/calibre-web, where the file it
+    points at has never existed — not there and not here — so it has been a
+    guaranteed 404 in every deployment of both (#1104). A crawler that gets no
+    answer applies its own default and crawls whatever it can reach, which on
+    a server with anonymous browsing enabled is the catalogue, and by extension
+    what the people using the server read.
+
+    The shipped default disallows everything, because a personal library is not
+    a public website. Publishing one is a deliberate choice, so it gets a
+    documented escape hatch rather than a code change: a robots.txt in the
+    config directory (next to app.db) wins over the shipped one and survives
+    upgrades.
+    """
+    override = os.path.join(constants.CONFIG_DIR, "robots.txt")
     try:
+        if os.path.isfile(override):
+            return send_from_directory(constants.CONFIG_DIR, "robots.txt")
         return send_from_directory(constants.STATIC_DIR, "robots.txt")
     except PermissionError:
         log.error("No permission to access robots.txt file.")
@@ -2544,9 +2518,13 @@ def register_post():
         content.role = config.config_default_role
         content.locale = config.config_default_locale
         content.sidebar_view = config.config_default_show
-        # Default to configured theme for new self-registered users (fallback to caliBlur=1)
+        # Seed the instance default theme, same as the admin-created paths. Goes
+        # through config_theme_code rather than assigning the raw value: a legacy
+        # config_theme of 0 means light, but a User.theme of 0 reads back as dark,
+        # so a raw copy would hand self-registered users a different theme than
+        # admin-created ones from the same setting (#736).
         try:
-            content.theme = getattr(config, 'config_theme', 1)
+            content.theme = config_theme_code(getattr(config, 'config_theme', None))
         except Exception:
             pass
         try:
@@ -2644,6 +2622,15 @@ def render_login(username="", password=""):
 def login():
     if current_user is not None and current_user.is_authenticated:
         return redirect(url_for('web.index'))
+
+    # #908: the UI preference is intentionally per-browser, not per-user, so it
+    # remains readable after logout. Route an anonymous HTML browser into the
+    # SPA's logged-out tree before rendering the Classic login template.
+    if spa.preferred_spa_html_request():
+        # The destination is fixed and app-owned. spa_shell_url() preserves a
+        # valid reverse-proxy subpath while rejecting hostile forwarded prefixes;
+        # never redirect to the user-controlled ``next`` query parameter.
+        return redirect(spa.spa_shell_url())
 
     # Handle OAuth-only authentication mode
     if config.config_login_type == constants.LOGIN_OAUTH:
@@ -2758,7 +2745,6 @@ def login_post():
                 # Track failed login attempt
                 try:
                     from scripts.cwa_db import CWA_DB
-                    import json
                     cwa_db = CWA_DB()
                     cwa_db.log_activity(
                         user_id=None,
@@ -2802,7 +2788,6 @@ def login_post():
                 # Track failed login attempt
                 try:
                     from scripts.cwa_db import CWA_DB
-                    import json
                     cwa_db = CWA_DB()
                     cwa_db.log_activity(
                         user_id=None,
@@ -2860,11 +2845,11 @@ def change_profile(kobo_support, hardcover_support, local_oauth_check, oauth_sta
         current_user.default_language = to_save.get("default_language", "all")
         current_user.locale = to_save.get("locale", "en")
         old_state = current_user.kobo_only_shelves_sync
-        # 1 -> 0: nothing has to be done
-        # 0 -> 1: all synced books have to be added to archived books, + currently synced shelfs which
-        # don't have to be synced have to be removed (added to Shelf archive)
         current_user.kobo_only_shelves_sync = int(to_save.get("kobo_only_shelves_sync") == "on") or 0
-        if old_state == 0 and current_user.kobo_only_shelves_sync == 1:
+        if kobo_sync_status.needs_shelf_reconciliation(old_state,
+                                                       current_user.kobo_only_shelves_sync):
+            # Before the commit here: a failed save rolls the tombstones back
+            # with the setting, so the two cannot disagree.
             kobo_sync_status.update_on_sync_shelfs(current_user.id)
         current_user.opds_only_shelves_sync = int(to_save.get("opds_only_shelves_sync") == "on") or 0
         current_user.hardcover_token = to_save.get("hardcover_token","" ).replace("Bearer ","" ) or None
@@ -3363,8 +3348,7 @@ def read_book(book_id, book_format):
     if current_user.is_authenticated:
         try:
             from scripts.cwa_db import CWA_DB
-            import json
-            
+
             # Detect source of book discovery
             source = request.args.get('from', 'direct')
             referer = request.headers.get('Referer', '')

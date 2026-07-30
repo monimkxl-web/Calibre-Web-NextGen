@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Link, useSearch } from 'wouter';
-import { ChevronLeft, SlidersHorizontal, ListChecks, Settings, RefreshCw, UploadCloud, LayoutGrid, List } from 'lucide-react';
+import { ChevronLeft, SlidersHorizontal, ListChecks, Settings, RefreshCw, UploadCloud, LayoutGrid, List, Pencil, Check, X } from 'lucide-react';
 import { useIntersectionObserver } from '../lib/useIntersectionObserver';
 import { BookCard } from '../components/BookCard';
 import { BookCover } from '../components/BookCover';
@@ -9,21 +9,23 @@ import { BulkBar } from '../components/BulkBar';
 import { Spinner, SpinnerCentered } from '../components/Spinner';
 import { EmptyState } from '../components/EmptyState';
 import { DiscoverSection } from '../components/DiscoverSection';
-import { useBooks, useEntityList, ENTITY_PLURAL, useMe } from '../lib/queries';
+import { useBooks, useAdvancedSearch, useEntityList, ENTITY_PLURAL, useMe, useRenameTag } from '../lib/queries';
 import type { EntityKind, ReadFilter, DiscoveryView } from '../lib/queries';
-import { apiPost, apiGet, type Book } from '../lib/api';
+import { apiPost, apiGet, ApiError, type Book, type AdvancedSearchParams } from '../lib/api';
+import { formatAuthors } from '../lib/authors';
 import { saveCatalog, loadCatalog } from '../lib/scrollCache';
 import { usePersistentBool } from '../lib/usePersistentBool';
 import { usePersistentChoice } from '../lib/usePersistentChoice';
 import { useT } from '../lib/i18n';
+import { useAnnouncer } from '../lib/a11y/announcer';
 import styles from './Catalog.module.css';
 
-const VIEW_LABEL: Record<DiscoveryView, string> = {
-  hot: 'Hot — Most Downloaded',
-  discover: 'Discover — Random Picks',
-  rated: 'Top Rated',
-  favorites: 'Favorites',
-  archived: 'Archived',
+const VIEW_OPTIONS: Record<DiscoveryView, { label: string }> = {
+  hot: { label: 'Hot — Most Downloaded' },
+  discover: { label: 'Discover — Random Picks' },
+  rated: { label: 'Top Rated' },
+  favorites: { label: 'Favorites' },
+  archived: { label: 'Archived' },
 };
 
 const SORT_OPTIONS = [
@@ -52,15 +54,54 @@ const READ_FILTERS: { label: string; value: ReadFilter }[] = [
   { label: 'Read', value: 'read' },
 ];
 
-const KIND_LABEL: Record<EntityKind, string> = {
-  author: 'Author',
-  series: 'Series',
-  tag: 'Tag',
-  publisher: 'Publisher',
-  language: 'Language',
-  rating: 'Rating',
-  format: 'Format',
+// Fork #640 — the plain Library view remembers its sort order and read filter
+// across full page reloads (localStorage, per browser). The in-memory scrollCache
+// only survives client-side back/forward, so an F5 previously reset sort → "Newest"
+// and the read filter → "All". Entity/series/discovery views keep their contextual
+// defaults (#573 series-order, #498 saved view) and are intentionally excluded — a
+// remembered whole-library sort must not leak into a series or author listing.
+const LIBRARY_SORT_KEY = 'cwng:library-sort-v1';
+const LIBRARY_READ_FILTER_KEY = 'cwng:library-readfilter-v1';
+const LIBRARY_SORT_VALUES = SORT_OPTIONS.map((o) => o.value);
+const LIBRARY_READ_FILTER_VALUES: ReadFilter[] = READ_FILTERS.map((f) => f.value);
+
+// A stored choice is honoured only if it is still a valid option; anything else
+// (a stale value, a foreign key, disabled storage) safely falls back to undefined
+// so the caller uses the contextual default.
+function readStoredChoice<T extends string>(key: string, allowed: readonly T[]): T | undefined {
+  try {
+    const stored = localStorage.getItem(key) as T | null;
+    return stored && allowed.includes(stored) ? stored : undefined;
+  } catch { return undefined; }
+}
+
+const KIND_OPTIONS: Record<EntityKind, { label: string }> = {
+  author: { label: 'Author' },
+  series: { label: 'Series' },
+  tag: { label: 'Tag' },
+  publisher: { label: 'Publisher' },
+  language: { label: 'Language' },
+  rating: { label: 'Rating' },
+  format: { label: 'Format' },
 };
+
+// Human-facing plural labels are deliberately separate from ENTITY_PLURAL:
+// route segments such as "authors" are identifiers, not gettext msgids.
+const KIND_PLURAL_OPTIONS: Record<EntityKind, { label: string }> = {
+  author: { label: 'Authors' },
+  series: { label: 'Series' },
+  tag: { label: 'Tags' },
+  publisher: { label: 'Publishers' },
+  language: { label: 'Languages' },
+  rating: { label: 'Ratings' },
+  format: { label: 'Formats' },
+};
+
+const DENSITY_OPTIONS = [
+  { value: 'comfortable', label: 'Comfortable' },
+  { value: 'compact', label: 'Compact' },
+  { value: 'dense', label: 'Dense' },
+] as const;
 
 interface CatalogProps {
   /** When set, the catalog is scoped to books linked to this entity. */
@@ -68,6 +109,12 @@ interface CatalogProps {
   entityId?: string | number;
   /** When set, render a fixed discovery view (hot/discover/rated/favorites/archived). */
   view?: DiscoveryView;
+  /** The user's saved default library view (#498): an advanced-search filter that
+   *  becomes the standing contents of Your Library. It scopes the LIBRARY LISTING
+   *  only — this is still the library page, with its heading, actions and Discover
+   *  strip (#928). Ignored for entity/discovery views and while a search is active,
+   *  which are explicit navigations away from the default view. */
+  defaultFilter?: AdvancedSearchParams;
 }
 
 // Merge a freshly-fetched page into the accumulator: UPSERT existing books by id
@@ -168,12 +215,21 @@ function useLibraryRefresh() {
   return { isRefreshing, message, error, refresh };
 }
 
-export function Catalog({ entityKind, entityId, view }: CatalogProps) {
+export function Catalog({ entityKind, entityId, view, defaultFilter }: CatalogProps) {
   const t = useT();
+  const announce = useAnnouncer();
   const libraryRefresh = useLibraryRefresh();
   const filtered = !!entityKind;
   const isView = !!view;
+  // "Show all books" — a per-visit escape from the saved default view. A standing
+  // filter that hides books with no way out is a trap; clearing it for good stays
+  // on the Advanced-search page that set it.
+  const [showingAll, setShowingAll] = useState(false);
   const isSeries = entityKind === 'series';
+  const renameTag = useRenameTag(entityId ?? '');
+  const [renamingTag, setRenamingTag] = useState(false);
+  const [tagNameDraft, setTagNameDraft] = useState('');
+  const [tagRenameError, setTagRenameError] = useState('');
   // Series views expose two extra series-order options and default to ascending
   // series order so the list reads 1, 2, 3… instead of newest-first (#573).
   const sortOptions = isSeries ? [...SERIES_SORT_OPTIONS, ...SORT_OPTIONS] : SORT_OPTIONS;
@@ -181,6 +237,8 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
   // Library-only controls (search box, advanced link, read-status filter) are
   // hidden for both entity-scoped and discovery views.
   const hideLibraryControls = filtered || isView;
+  // The plain Library tab — the only view whose sort/read-filter is persisted (#640).
+  const isPlainLibrary = !filtered && !isView;
 
   // Scroll/state restoration (#578): identity of THIS catalog instance (library
   // vs a specific entity vs a discovery view) — stable across a book → Back trip.
@@ -203,8 +261,32 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
   const [allBooks, setAllBooks] = useState<Book[]>(() => snap?.books ?? []);
   const [searchInput, setSearchInput] = useState(() => snap?.searchInput ?? '');
   const [search, setSearch] = useState(() => snap?.search ?? '');
-  const [sort, setSort] = useState(() => snap?.sort ?? defaultSort);
-  const [readFilter, setReadFilter] = useState<ReadFilter>(() => (snap?.readFilter as ReadFilter) ?? 'all');
+  const [sort, setSort] = useState(() =>
+    snap?.sort
+    ?? (isPlainLibrary ? readStoredChoice(LIBRARY_SORT_KEY, LIBRARY_SORT_VALUES) : undefined)
+    ?? defaultSort);
+  const [readFilter, setReadFilter] = useState<ReadFilter>(() =>
+    (snap?.readFilter as ReadFilter)
+    ?? (isPlainLibrary ? readStoredChoice(LIBRARY_READ_FILTER_KEY, LIBRARY_READ_FILTER_VALUES) : undefined)
+    ?? 'all');
+
+  // Persist the Library view's sort + read filter so a full reload restores them (#640).
+  // Scoped to the plain library — entity/discovery views must not overwrite the key.
+  useEffect(() => {
+    if (!isPlainLibrary) return;
+    try { localStorage.setItem(LIBRARY_SORT_KEY, sort); } catch { /* storage can be disabled */ }
+  }, [isPlainLibrary, sort]);
+  useEffect(() => {
+    if (!isPlainLibrary) return;
+    try { localStorage.setItem(LIBRARY_READ_FILTER_KEY, readFilter); } catch { /* storage can be disabled */ }
+  }, [isPlainLibrary, readFilter]);
+
+  // Is the saved default view (#498) driving this listing? It scopes the plain
+  // library only — an entity or discovery view, or a search, is an explicit
+  // navigation out of it, and the saved filter carries no free-text field to
+  // intersect a search with anyway. Declared here because resetKey below is part
+  // of the filter identity.
+  const filterActive = !!defaultFilter && !filtered && !isView && !search && !showingAll;
 
   // Multi-select / bulk mode
   const [selecting, setSelecting] = useState(false);
@@ -214,10 +296,12 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
   // never while multi-selecting (the whole card toggles selection then).
   const me = useMe().data;
   const canEdit = !!me?.role?.edit;
+  const canRenameTag = entityKind === 'tag' && canEdit;
   const canUpload = !!me?.role?.upload;
 
   // Discover section visibility (persisted; toggled by the gear menu or its ×).
   const [discoverHidden, setDiscoverHidden] = usePersistentBool('cwng_discover_hidden_v1', false);
+  const [showHidden, setShowHidden] = usePersistentBool('cwng_show_hidden_books_v1', false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [density, setDensity] = usePersistentChoice(
     'cwng:catalog-density-v1', ['comfortable', 'compact', 'dense'] as const, 'compact');
@@ -227,24 +311,58 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
   const [gridNode, setGridNode] = useState<HTMLDivElement | null>(null);
   const fallbackPerPage = me?.display?.books_per_page && me.display.books_per_page > 0
     ? me.display.books_per_page : 24;
+  // columnCount starts as a GUESS derived from books_per_page; the real value is
+  // measured off the rendered grid below. The guess and the measurement rarely
+  // agree, so page 1 used to be fetched twice — once at the guessed size, then
+  // again once the measurement landed, with the first response thrown away
+  // (#1144). gridMeasured gates the query so only the measured size is ever
+  // requested; the guess survives only as the fail-open fallback.
   const [columnCount, setColumnCount] = useState(() => Math.max(1, Math.ceil(fallbackPerPage / rowsPerLoad)));
+  const [gridMeasured, setGridMeasured] = useState(false);
   const perPage = rowsPerLoad * columnCount;
   const [seriesPresentation, setSeriesPresentation] = usePersistentChoice(
     'cwng:series-presentation-v1', ['grid', 'list'] as const, 'grid');
   const settingsRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!gridNode || typeof ResizeObserver === 'undefined') return;
+    if (!gridNode) return;
     const measure = () => {
       const tracks = getComputedStyle(gridNode).gridTemplateColumns.trim();
-      const next = tracks && tracks !== 'none' ? tracks.split(/\s+/).length : 1;
-      setColumnCount(Math.max(1, next));
+      // An empty or 'none' track list means the grid has not been laid out yet
+      // (a hidden ancestor, a panel mid-transition), which is the absence of a
+      // measurement rather than a measurement of one column. Releasing the gate
+      // on it would query at rowsPerLoad x 1 and then correct once the real
+      // layout arrived — reinstating the double fetch this gate exists to stop.
+      // Leave gridMeasured false and let the next observer callback, or the
+      // fail-open timer, resolve it.
+      if (!tracks || tracks === 'none') return;
+      setColumnCount(Math.max(1, tracks.split(/\s+/).length));
+      setGridMeasured(true);
     };
+    // Measure first, observe second. Without a ResizeObserver the grid stops
+    // reacting to later resizes, but the one measurement that the initial query
+    // waits on still happens — the absence of the observer used to skip it
+    // entirely, which would now mean waiting out the fail-open timer on every
+    // load and then querying at the guessed size anyway.
     measure();
+    if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
     observer.observe(gridNode);
     return () => observer.disconnect();
   }, [gridNode, density]);
+
+  // Fail-open. The measurement needs the grid element to exist, and a first
+  // attempt at this gate deadlocked: no data -> no grid -> no observer -> no
+  // measurement -> query stays disabled -> no data. Rendering the loading state
+  // inside the grid container (below) is what breaks that cycle, but the gate
+  // must not be the only thing standing between a user and their library, so
+  // any path that fails to measure within a frame falls back to the guess and
+  // queries anyway. Worst case is the old redundant fetch; never an empty page.
+  useEffect(() => {
+    if (gridMeasured) return;
+    const timer = setTimeout(() => setGridMeasured(true), 150);
+    return () => clearTimeout(timer);
+  }, [gridMeasured]);
 
   const accKeyRef = useRef<string>(snap?.resetKey ?? '');
 
@@ -254,6 +372,8 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
   const entityName = filtered
     ? entityListQuery.data?.items.find((e) => String(e.id) === String(entityId))?.name
     : undefined;
+  const entityFailed = filtered && !!entityListQuery.error;
+  const entityMissing = filtered && !entityListQuery.isPending && !!entityListQuery.data && !entityName;
 
   // Seed the search box from a ?q= query param (the persistent top-bar search
   // navigates here as /?q=<term>). Library view only.
@@ -283,7 +403,11 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
     };
   }, [settingsOpen]);
 
-  const resetKey = [search, sort, readFilter, entityKind ?? '', entityId ?? '', view ?? '', perPage].join('|');
+  // The saved default view is part of the filter identity: turning it on/off (or
+  // saving a different one) changes which books belong here, so the accumulator
+  // must reset rather than append the new set onto the old (#928).
+  const resetKey = [search, sort, readFilter, entityKind ?? '', entityId ?? '', view ?? '', perPage, showHidden,
+    filterActive ? JSON.stringify(defaultFilter) : ''].join('|');
 
   // Any filter change resets paging to the first page — except on the first
   // restored mount, where the rehydrated page must survive (#578).
@@ -300,8 +424,14 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
 
   // Persist this catalog's state on unmount (e.g. navigating into a book) so a
   // later Back rehydrates the loaded pages, filters and scroll position (#578).
-  const persistRef = useRef({ page, books: allBooks, resetKey: accKeyRef.current, search, searchInput, sort, readFilter });
-  persistRef.current = { page, books: allBooks, resetKey: accKeyRef.current, search, searchInput, sort, readFilter };
+  // Whether this listing's contents are the server's call — a search, an entity
+  // page, a discovery view or the saved default filter. Recorded on the snapshot
+  // so an edit elsewhere in the app knows whether it may patch a book in place
+  // or has to let the view rebuild (#1169). Computed here because this is where
+  // the knowledge lives.
+  const membershipFiltered = !!search || !!entityKind || !!view || filterActive;
+  const persistRef = useRef({ page, books: allBooks, resetKey: accKeyRef.current, search, searchInput, sort, readFilter, membershipFiltered });
+  persistRef.current = { page, books: allBooks, resetKey: accKeyRef.current, search, searchInput, sort, readFilter, membershipFiltered };
 
   // Track the live scroll offset in a ref. Reading window.scrollY in the unmount
   // cleanup is too late: by then the catalog has been swapped for the (shorter)
@@ -347,7 +477,15 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const { data, isLoading, isFetching, isPlaceholderData, error } = useBooks({
+  // A series shown as a list renders no grid, so there is nothing to measure and
+  // nothing to wait for — it queries at the guessed size as before. Mirrors the
+  // presentation condition on the list branch below; multi-select turns the grid
+  // back on, which is why it belongs here too.
+  const usesGrid = !(isSeries && seriesPresentation === 'list' && !selecting);
+  const gridReady = gridMeasured || !usesGrid;
+
+  // Both hooks are always called (hook order is fixed); exactly one is enabled.
+  const booksQuery = useBooks({
     page,
     perPage,
     search,
@@ -356,7 +494,17 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
     entityKind,
     entityId,
     view,
+    showHidden: !hideLibraryControls && showHidden,
+    enabled: !filterActive && gridReady,
   });
+  // The read/unread control is an explicit user action, so it overrides the
+  // read_status baked into the saved filter; sort is the library's own.
+  const advParams: AdvancedSearchParams | null = filterActive && gridReady
+    ? { ...defaultFilter, sort, ...(readFilter !== 'all' ? { read_status: readFilter } : {}) }
+    : null;
+  const advQuery = useAdvancedSearch(advParams, page, perPage);
+  const { data, isLoading, isFetching, isPlaceholderData, error } =
+    filterActive ? advQuery : booksQuery;
 
   // Accumulate pages; replace the accumulator whenever the filter set changes.
   // Skip placeholder data: on a filter change react-query briefly returns the
@@ -375,7 +523,11 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
 
   const total = data?.total ?? 0;
   const hasMore = allBooks.length < total;
-  const isFirstLoad = isLoading && allBooks.length === 0;
+  // A disabled query is not "loading" as far as react-query is concerned, so the
+  // pre-measurement render has to be treated as first load explicitly. Without
+  // this it falls through to the empty state and flashes "No books here" before
+  // the first request is even made.
+  const isFirstLoad = (isLoading || !gridReady) && allBooks.length === 0;
 
   // The observer is a convenience, not the only way to reach another page:
   // this same guarded action also backs the keyboard/AT-visible Load more button.
@@ -388,7 +540,50 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
     enabled: hasMore && !isFetching,
   });
 
-  const heading = isView ? t(VIEW_LABEL[view!]) : filtered ? (entityName ?? '…') : t('Your Library');
+  const heading = isView
+    ? t(VIEW_OPTIONS[view!].label)
+    : filtered
+      ? entityFailed
+        ? t('Could not load this page')
+        : entityMissing
+          ? t('Page not found')
+          : (entityName ?? '…')
+      : t('Your Library');
+  const renameTriggerRef = useRef<HTMLButtonElement>(null);
+  const closeTagRename = () => {
+    setRenamingTag(false);
+    requestAnimationFrame(() => renameTriggerRef.current?.focus());
+  };
+  const beginTagRename = () => {
+    setTagNameDraft(entityName ?? '');
+    setTagRenameError('');
+    setRenamingTag(true);
+  };
+  const submitTagRename = (event: React.FormEvent) => {
+    event.preventDefault();
+    const next = tagNameDraft.trim();
+    if (!next) { setTagRenameError(t('Tag name cannot be empty')); return; }
+    renameTag.mutate(next, {
+      onSuccess: () => {
+        closeTagRename();
+        announce(t('Tag renamed to {name}', { name: next }));
+      },
+      onError: (error) => {
+        if (error instanceof ApiError) {
+          const messages: Record<number, string> = {
+            400: t('Enter a valid tag name'),
+            401: t('You must be signed in'),
+            403: t('You are not allowed to edit metadata'),
+            404: t('Tag not found'),
+            409: t('A tag with that name already exists'),
+          };
+          setTagRenameError(messages[error.status] ?? t('Could not rename tag'));
+        } else {
+          setTagRenameError(t('Could not rename tag'));
+        }
+      },
+    });
+  };
   const countLabel = total > 0
     ? search && !filtered
       ? t('{count} results for "{query}"', { count: total, query: search })
@@ -396,20 +591,56 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
     : '';
 
   return (
-    <main className={styles.container}>
+    <main className={styles.container} data-testid="catalog-page">
       {filtered && (
         <Link href={`/${ENTITY_PLURAL[entityKind!]}`} className={styles.back}>
           <ChevronLeft size={16} />
-          All {ENTITY_PLURAL[entityKind!]}
+          {t('Show all {items}', { items: t(KIND_PLURAL_OPTIONS[entityKind!].label) })}
         </Link>
       )}
 
+      {/* Say why the library is a subset, and offer the way out. Without this a
+          saved filter is indistinguishable from missing books (#928). */}
+      {filterActive && (
+        <div className={styles.defaultFilterNotice} data-testid="default-filter-notice">
+          <SlidersHorizontal size={15} aria-hidden="true" focusable={false} />
+          <span>{t('Showing your default library view.')}</span>
+          <button type="button" className={styles.defaultFilterShowAll}
+            data-testid="default-filter-show-all"
+            onClick={() => { setShowingAll(true); setPage(1); }}>
+            {t('Show all books')}
+          </button>
+          <Link href="/search" className={styles.defaultFilterEdit}>{t('Edit default view')}</Link>
+        </div>
+      )}
+
       <div className={styles.header}>
-        {filtered && <span className={styles.kindLabel}>{t(KIND_LABEL[entityKind!])}</span>}
-        <h1 className={styles.title}>{heading}</h1>
+        {filtered && <span className={styles.kindLabel}>{t(KIND_OPTIONS[entityKind!].label)}</span>}
+        <h1 className={renamingTag ? 'sr-only' : styles.title}>{heading}</h1>
+        {renamingTag ? (
+          <form className={styles.renameForm} onSubmit={submitTagRename}>
+            <label className="sr-only" htmlFor="tag-name-input">{t('Tag name')}</label>
+            <input id="tag-name-input" className={styles.renameInput} value={tagNameDraft} autoFocus
+              aria-invalid={!!tagRenameError} aria-describedby={tagRenameError ? 'tag-rename-error' : undefined}
+              onKeyDown={(event) => { if (event.key === 'Escape') closeTagRename(); }}
+              onChange={(event) => setTagNameDraft(event.target.value)} />
+            <button type="submit" className={styles.renameButton} disabled={renameTag.isPending}
+              aria-label={t('Save tag name')}><Check size={18} aria-hidden="true" focusable={false} /></button>
+            <button type="button" className={styles.renameButton} onClick={closeTagRename}
+              aria-label={t('Cancel')}><X size={18} aria-hidden="true" focusable={false} /></button>
+            {tagRenameError && <span id="tag-rename-error" className={styles.renameError} role="alert">{tagRenameError}</span>}
+          </form>
+        ) : (
+          canRenameTag && entityName ? (
+            <button ref={renameTriggerRef} type="button" className={styles.renameButton} onClick={beginTagRename}
+              aria-label={t('Rename tag {name}', { name: entityName })}>
+              <Pencil size={16} aria-hidden="true" focusable={false} />
+            </button>
+          ) : null
+        )}
         {/* role=status so the result count is announced when filters/search
             change it and when load-more grows it (SC 4.1.3). */}
-        {countLabel && <span className={styles.count} role="status">{countLabel}</span>}
+        {countLabel && <span className={styles.count} role="status" data-testid="catalog-count">{countLabel}</span>}
         {isSeries && (
           <div className={styles.viewToggle} role="group" aria-label={t('Series view')}>
             <button type="button" onClick={() => setSeriesPresentation('grid')}
@@ -506,6 +737,7 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
           <div className={styles.settingsWrap} ref={settingsRef}>
             <button
               type="button"
+              data-testid="catalog-view-settings"
               className={settingsOpen ? styles.gearBtnActive : styles.gearBtn}
               onClick={() => setSettingsOpen((o) => !o)}
               aria-haspopup="true"
@@ -516,7 +748,7 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
               <Settings size={15} />
             </button>
             {settingsOpen && (
-              <div className={styles.settingsMenu}>
+              <div className={styles.settingsMenu} data-testid="catalog-view-settings-menu">
                 <p className={styles.settingsHead}>{t('View settings')}</p>
                 <label className={styles.settingsItem}>
                   <input
@@ -527,13 +759,25 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
                   />
                   <span>{t('Show Discover section')}</span>
                 </label>
+                {!me?.role?.anonymous && (
+                  <label className={styles.settingsItem}>
+                    <input
+                      type="checkbox"
+                      data-testid="show-hidden-books"
+                      className={styles.settingsCheck}
+                      checked={showHidden}
+                      onChange={(e) => setShowHidden(e.target.checked)}
+                    />
+                    <span>{t('Show hidden books')}</span>
+                  </label>
+                )}
                 <fieldset className={styles.densityField}>
                   <legend>{t('Book density')}</legend>
-                  {(['comfortable', 'compact', 'dense'] as const).map((choice) => (
-                    <label key={choice} className={styles.settingsItem}>
-                      <input type="radio" name="book-density" value={choice}
-                        checked={density === choice} onChange={() => setDensity(choice)} />
-                      <span>{t(choice === 'comfortable' ? 'Comfortable' : choice === 'compact' ? 'Compact' : 'Dense')}</span>
+                  {DENSITY_OPTIONS.map((option) => (
+                    <label key={option.value} className={styles.settingsItem}>
+                      <input type="radio" name="book-density" value={option.value}
+                        checked={density === option.value} onChange={() => setDensity(option.value)} />
+                      <span>{t(option.label)}</span>
                     </label>
                   ))}
                 </fieldset>
@@ -571,7 +815,16 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
       )}
 
       {isFirstLoad ? (
-        <SpinnerCentered size={36} />
+        // The loading state renders INSIDE the grid container rather than in
+        // place of it. The column measurement reads gridTemplateColumns off this
+        // element, and a CSS grid reports its tracks even with no cards in it —
+        // so having it on the first paint is what lets the very first query use
+        // the real column count instead of a guess (#1144).
+        <div ref={setGridNode} className={`${styles.grid} ${styles[`density_${density}`]}`}>
+          <div className={styles.gridLoading}>
+            <SpinnerCentered size={36} />
+          </div>
+        </div>
       ) : error ? (
         <EmptyState message={error instanceof Error ? error.message : t('Failed to load books.')} />
       ) : allBooks.length === 0 && !isFetching ? (
@@ -597,7 +850,7 @@ export function Catalog({ entityKind, entityId, view }: CatalogProps) {
                     </span>
                     <span className={styles.bookListInfo}>
                       <strong>{book.title}</strong>
-                      <span>{book.authors.join(', ')}</span>
+                      <span>{formatAuthors(book.authors)}</span>
                     </span>
                     {book.series_index != null && (
                       <span className={styles.bookListIndex}>

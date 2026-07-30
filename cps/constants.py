@@ -170,16 +170,38 @@ BookMeta = namedtuple('BookMeta', 'file_path, extension, title, author, cover, d
                                   'series_id, languages, publisher, pubdate, identifiers')
 
 def _read_text(path: str, default: str = "") -> str:
+    # An empty file falls back too: a zero-byte /app/CWA_RELEASE used to make
+    # INSTALLED_VERSION the empty string, which silently disables the update
+    # indicator instead of reading as an unknown version.
     try:
         with open(path, 'r') as f:
-            return f.read().strip()
+            return f.read().strip() or default
     except Exception:
         return default
 
-# Versions are resolved at container startup by cwa-init and provided via env and persisted files.
-# Avoid any network or slow I/O during module import.
-INSTALLED_VERSION = os.environ.get("CWA_INSTALLED_VERSION") or _read_text("/app/CWA_RELEASE", "v0.0.0")
-STABLE_VERSION = os.environ.get("CWA_STABLE_VERSION") or _read_text("/app/CWA_STABLE_RELEASE", "v0.0.0")
+# What INSTALLED_VERSION reads as when the build never stamped a version —
+# a source checkout, a bare-metal install, or a zero-byte /app/CWA_RELEASE.
+# It has to parse as a version so ordering comparisons keep working, which
+# also means it parses as a *release tag*: consumers that turn a version into
+# a release link must special-case it or they emit a link to a tag that was
+# never published (fork #1231).
+UNKNOWN_VERSION = "v0.0.0"
+
+# The installed version is baked at build time and surfaced by cwa-init via
+# env; avoid any network or slow I/O during module import. The *latest
+# published* version deliberately does NOT live here — a module-level binding
+# read once at import can never go anything but stale (fork #1108). It is
+# resolved on demand and cached by cps/services/latest_release.py.
+_stamped_version = os.environ.get("CWA_INSTALLED_VERSION") or _read_text("/app/CWA_RELEASE", "")
+
+# Whether the build actually stamped a version, as opposed to us falling back
+# to the sentinel. The version string alone cannot answer this: UNKNOWN_VERSION
+# is a well-formed version, so a downstream fork pointing CWA_RELEASE_REPO at
+# its own repo could legitimately be running a published v0.0.0. Only this
+# module knows which of the two happened, so it has to say so out of band.
+VERSION_IS_STAMPED = bool(_stamped_version)
+
+INSTALLED_VERSION = _stamped_version or UNKNOWN_VERSION
 
 USER_AGENT = f"Calibre-Web-NextGen/{INSTALLED_VERSION}"
 

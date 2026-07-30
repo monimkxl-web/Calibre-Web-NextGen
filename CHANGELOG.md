@@ -16,6 +16,528 @@ is for things you can see or feel when running the app.
 
 ## [Unreleased]
 
+### Fixed
+
+- **KOReader's plugin updater kept saying "no new release available" when a newer
+  sync plugin existed.** If you had pointed Updates Manager (or
+  appstore.koplugin) at the main Calibre-Web NextGen repository, it stopped
+  finding updates after v4.1.16 — nine releases in a row shipped no plugin
+  download for it to see, so it reported you were current while three plugin
+  fixes went out without reaching your device. Plugin-changing releases now
+  attach the plugin download automatically, so that setup updates itself again.
+  Releases that don't touch the plugin still publish nothing, so you won't be
+  prompted to reinstall an identical plugin.
+
+### Added
+
+- **The KOReader page now explains how to auto-update the sync plugin.** Visiting
+  `/kosync` only ever described the manual download-and-copy route, so the
+  in-place update path existed but was undiscoverable — the repository to point
+  an update manager at was written down nowhere a user would look. That page and
+  the README now name it, and spell out why the plugin's version can sit behind
+  your server version without anything being wrong.
+
+- **Every CWA settings page 404'd when the app was mounted under a subpath.** If
+  you run Calibre-Web NextGen behind a reverse proxy on a prefix that starts the
+  same way as its own pages — `/cwa` being the obvious one — then "CWA settings
+  (ingest/convert)", "Duplicate detection settings", the statistics dashboard,
+  and the library-refresh button all came back as Not Found, while the ordinary
+  Admin links right beside them worked. That mismatch was the tell: the mount
+  prefix was being removed from any address that merely *began* with the same
+  letters, so `/cwa-settings` was cut down to `-settings`, which is not a page.
+  All 37 CWA pages and actions were affected — settings, duplicate detection,
+  library refresh, log viewing and downloads, the EPUB fixer, library conversion,
+  scheduled tasks and the statistics screens. The prefix is now only removed at a
+  real path boundary, so both styles of proxy setup work: one that strips the
+  prefix before passing the request on, and one that leaves it in place. A prefix
+  written with a trailing slash (`PROXY_SCRIPT_NAME=/cwa/`) is also accepted now
+  — it used to break every page in a second, separate way. Reported by
+  [@chloeroform](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1248)
+  ([#1248](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1248)).
+
+## [v4.1.25] - 2026-07-30
+
+### Added
+
+- **You can give ComicVine your own API key.** ComicVine searches have always
+  gone out on a single key shipped inside the app that every install shares, so
+  one busy install can use up the allowance for everyone and searches quietly
+  come back empty. You can now put your own free key in the 🔑 Keys panel of the
+  metadata search window and get your own allowance. Nothing changes if you
+  don't: ComicVine keeps working out of the box on the shared key. If you prefer
+  to configure it at the container level, `COMICVINE_API_KEY` and
+  `COMICVINE_API_KEY_FILE` work too. When ComicVine does refuse a search, the log
+  now says so and tells you which key was used, instead of looking like the book
+  simply wasn't found. Reported by
+  [@tomaioo](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1242)
+  ([#1242](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1242)).
+
+- **Custom columns are editable in the new UI.** Your own calibre columns — page
+  counts, reading status, notes, shelf location — showed up on a book's page but
+  there was nowhere to change them, so setting one meant switching back to the
+  classic view. The edit screen now has a Custom columns section with the right
+  control for each column type: a number box for integers, a date picker, a
+  yes/no menu, a star rating, a text area for long notes, and a dropdown of the
+  allowed values for enumerated columns. Reported by @jasonxbergman (#997) and
+  by mx.meredith on Discord.
+
+### Fixed
+
+- **A mistyped API-key file path can no longer hang or crash the whole server.**
+  If you supply a provider token by pointing `HARDCOVER_TOKEN_FILE` or
+  `COMICVINE_API_KEY_FILE` at a file (the Docker-secrets style), the app reads
+  that file when it needs the token. Point it at something that isn't a plain
+  file — a named pipe nothing is writing to, or a device like `/dev/zero` — and
+  the read never finished: the whole app froze, or memory climbed until it was
+  killed. Both now fail cleanly with a log line naming the file, and the read is
+  size-limited. A correctly configured secret file behaves exactly as before.
+
+- **A custom column holding just the word "None" no longer erases itself when
+  you save.** Type `None` into a notes or comments column — on its own, as the
+  whole value — and the column came back empty, in both the new UI and the
+  classic editor, with the save reporting success. Anything already in the
+  column was lost. `None` is the value the yes/no dropdown uses behind the
+  scenes to mean "not set", and that meaning was being applied to every kind
+  of column, including free-text ones where it is ordinary writing. Number and
+  date columns are deliberately unchanged: there the word still empties the
+  field, as it always has
+  ([#1233](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1233)).
+
+- **Deleting a highlight in KOReader now actually removes it from the server.**
+  Creating highlights synced fine, but deleting one reported "Server push
+  failed" and the deletion never went anywhere — reopen the book on another
+  device and the highlight was still there. The push was failing inside the
+  plugin before it ever became a request, so nothing showed up in the server log
+  either, which is why this took several passes to find. The KOReader plugin is
+  updated to 4.1.25; open KOReader's Updates Manager to pick it up, or the plugin
+  page in its menu will show the new version. Reported by
+  [@iroQuai](https://github.com/new-usemame/Calibre-Web-NextGen/issues/920)
+  ([#920](https://github.com/new-usemame/Calibre-Web-NextGen/issues/920),
+  [#905](https://github.com/new-usemame/Calibre-Web-NextGen/issues/905),
+  [#699](https://github.com/new-usemame/Calibre-Web-NextGen/issues/699)).
+
+- **The version number on the admin page no longer links to a release that
+  doesn't exist.** On a build that was never stamped with a version — running
+  from a source checkout rather than one of the published Docker images — the
+  version read `v0.0.0`, and because that looks like an ordinary version it was
+  turned into a link to a release tag of that name, which 404s. It now renders
+  as plain text when there is nothing real to point at. The same page also
+  stopped showing a stray blank line after the version, and now agrees with the
+  version the app reports to other services. Contributed by
+  [@chloeroform](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1231)
+  ([#1231](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1231)).
+
+- **Brazilian Portuguese covers 120 more of the interface, and 57 phrases that
+  were holding the wrong text are corrected.** With the language set to
+  Brazilian Portuguese, the Hardcover match-review screens, the announcement
+  email form, backup and restore messages, the app-password help text and a
+  long tail of task and error messages still read in English. Some of those
+  were worse than untranslated: gettext had guessed them from a similar English
+  sentence and marked the guess provisional, so the file was holding Portuguese
+  that said something else entirely — "Hardcover ID applied successfully" was
+  carrying the text for "{} user(s) removed successfully", and "Email Your
+  Users" was carrying "Edit Users". A provisional entry is dropped when the
+  catalog is compiled, so those showed in English while the wrong Portuguese sat
+  in the file waiting for somebody to confirm it. All 57 are now written out
+  properly, which takes Brazilian Portuguese to 1,409 of 2,609 phrases.
+  Contributed by [@pedronora](https://github.com/pedronora)
+  ([#1227](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1227)).
+
+- **Ingest told you to install an ACSM plugin you already had.** When an `.acsm`
+  fulfillment ticket failed to convert, the log always said no ACSM-capable
+  plugin was installed — even when one was installed, had run, and had printed
+  the actual reason it gave up, such as `DeACSM v0.0.16: ADE auth is missing or
+  broken`. That sent people looking for a missing plugin instead of at the real
+  problem. The ingest log now repeats the plugin's own reason when a plugin ran,
+  and still suggests installing one only when nothing handled the file. Reported
+  by @auspex (#984).
+
+## [v4.1.24] - 2026-07-29
+
+### Fixed
+
+- **The "Browse languages" button on the What's New page now reads in Russian.** Russian is otherwise fully translated, so this one phrase sat in English on a screen that already said "Просмотр авторов" and "Просмотр тегов" right beside it. The new interface uses its English text as the lookup key, so a missing translation quietly renders the English rather than reporting anything — which is how a single gap like this survives until someone reading the page notices it. Russian is now complete at 2,606 of 2,606 phrases. Contributed by [@standhaftsohnsergius](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1220) ([#1220](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1220)).
+
+- **The new interface now speaks Dutch throughout, instead of showing most of its labels in English.** The sidebar, search, upload, book pages, shelves and settings were largely English even with the language set to Dutch, which is what "several labels are still in english, others in Dutch" meant when it was reported. Nothing was broken, which is why it lasted: the new interface uses its English text as the lookup key, so a missing translation quietly shows the English rather than reporting anything, and only someone reading the screens would notice. Of the 821 phrases the new interface can translate, Dutch had 84. It now has all of them — 737 added. Along the way the wording was lined up with the Dutch already used on the older screens, so tags read as "Labels" and shelves as "Boekenplanken" everywhere rather than changing name depending on which page you were looking at. The five built-in shelves ("Currently Reading", "Highly Rated" and the rest) were a separate problem found while checking the fix: they come from a different part of the code, so they sat in English in an otherwise Dutch sidebar even once everything else was translated, and they are now Dutch too. So were the sidebar's Appearance and theme settings, the sort fields, the whole list of search filter conditions ("contains", "is between", "is empty") and the What's New buttons: the check that was meant to catch missing Dutch could only see phrases written out at the point they are displayed, and those are assembled from a list, so 76 of them were never checked and stayed English while the check reported Dutch as complete. The check now works from the full set of phrases the app ships for translation, which is what the two earlier gaps had in common, so a phrase cannot go missing by virtue of how it happens to be written. Release notes stay in English on purpose. Other languages are still mostly untranslated in the new interface and are tracked separately. Reported by [@iroQuai](https://github.com/new-usemame/Calibre-Web-NextGen/issues/886) ([#886](https://github.com/new-usemame/Calibre-Web-NextGen/issues/886), [#1217](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1217)).
+
+- **Most of the new interface now speaks French instead of falling back to English.** Uploading a book, editing its metadata, the Files and convert-format panel, your profile page, the admin screens, the cover picker and the reader were largely in English even with the interface set to French. Nothing was broken, which is why it lasted: the new interface uses its English text as the lookup key, so a missing translation quietly shows the English rather than reporting anything, and only someone reading the screens would notice. Of the 821 phrases the new interface can translate, French had 276. It now has all of them — 545 added — so the pages in the report are covered along with the ones not yet reached, including the Appearance and theme settings, the sort fields and the full list of search filter conditions ("contains", "is between", "is empty"). Two checks were added so this cannot creep back unnoticed: one fails the build if a French phrase goes missing, and one covers all 28 languages, catching a translation that loses a placeholder like the name in "Reset password for {name}" — which would look translated while rendering wrong. Release notes stay in English on purpose. Other languages are still mostly untranslated in the new interface and are tracked separately. Reported by [@hayvan96](https://github.com/new-usemame/Calibre-Web-NextGen/issues/615) ([#615](https://github.com/new-usemame/Calibre-Web-NextGen/issues/615)).
+
+- **A KOReader sync that could not read the device's highlights no longer reports them as deleted.** To work out what you removed, the plugin compares the highlights on the device now against the ones it last sent, and anything missing is named to the server as a deletion. Whether it had actually managed to read the device was decided by a fixed property of the device type rather than by the read itself, so a read that came back with nothing was indistinguishable from a book you had cleared by hand — and every highlight in it was named for deletion. Coming back with nothing is not unusual: the plugin picks the source before asking the server for the book's highlights and reads it afterwards, so closing the book while that request is in flight is enough, as is the reader's own database being locked or an SD card being pulled. The server carries out the deletions it is given and does not bring a deleted highlight back, so the loss was permanent. A read that fails now says so, and a sync that cannot see your highlights leaves them alone; one that genuinely finds none still syncs the deletion, so removing your last highlight works as before. Found while investigating [#920](https://github.com/new-usemame/Calibre-Web-NextGen/issues/920), reported by [@iroQuai](https://github.com/new-usemame/Calibre-Web-NextGen/issues/699). Needs plugin 4.1.24 on the device.
+
+- **Adding a book no longer fills the log with "Permission denied" warnings, and the one-time database upgrades now actually record that they've run.** Every ingest printed five warnings about being unable to write to `/app/calibre-web-automated/.cwa_migrations`, a folder that doesn't exist and isn't writable. The upgrades themselves worked, so nothing was broken in a way you could see — but because they could never write down that they'd finished, they ran again from scratch on every single book that came in. The cause was that the app works out where to keep its own files from a setting that was only being handed to two of the eleven background services. The ingest service wasn't one of them, so it kept its notes in the program folder instead of your config folder, while everything else used the right one. That setting is now applied once for the whole container, so every service agrees on where state lives, including any added later. Reported by [@auspex](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1162) ([#1162](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1162)).
+
+- **When a highlight fails to sync, KOReader now tells you why instead of just "Server push failed".** The plugin knew the reason and threw it away: it was written to the debug log, which is off unless you have turned it on, and the part of the code that shows the message was handed a blank. So a sync that never left the device looked exactly like one the server had rejected, and neither the device nor the server had anything written down about it. The reason is now shown on screen and recorded in `crash.log`. This is a diagnostic change rather than a fix for the underlying failure, and it is what the remaining investigation into highlight deletions ([#920](https://github.com/new-usemame/Calibre-Web-NextGen/issues/920), reported by [@iroQuai](https://github.com/new-usemame/Calibre-Web-NextGen/issues/920)) has been waiting on.
+
+- **A running install is told about new releases again, instead of being stuck on whatever was newest the day its container started.** The admin page's "Update available" line compared your installed version against a value fetched once, at container start, and written to a file — so a container that had been up for a week was still comparing against the release list from a week earlier, and the notice for anything published since never appeared. Restarting the container was the only way to refresh it, which is the one thing someone who doesn't know an update exists has no reason to do. The latest release is now looked up when the page is actually rendered, cached for six hours so it costs at most a handful of requests a day, and run on a background thread so a slow lookup delays only that one page and never holds up anyone else's browsing. Two related mix-ups went with it: `--version` on the command line and the updater's own version report both named the newest *published* release rather than the one you were running, which made the updater tell some installs they were already current when they weren't. Reported by [@chloeroform](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1108) ([#1108](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1108)).
+
+## [v4.1.23] - 2026-07-28
+
+### Fixed
+
+- **A newly imported book no longer has a different book's details written over it.** With automatic metadata fetching switched on, importing a book would sometimes replace its correct title, author and description with those of an entirely different book — often another title by the same author, sometimes one that isn't published yet. Nothing flagged it: the log read `Successfully applied`, and the only way to notice was to spot the wrong book in your library later. The cause was that whichever result a metadata site happened to list first was accepted without checking it was even the same book. A freshly imported file usually carries no ISBN, and the ISBN was the only thing being checked. Results are now matched on the title's identifying words, and one that doesn't match — or that matches the title but names a different author — is refused, leaving the book as it was imported. Books in a series are the case this most needed to get right, since their titles differ by only a word or two. Reported by [@auspex](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1164) ([#1164](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1164)).
+
+- **A book you just edited no longer drops out of your library.** Save a change to a book, head back to the library, and the book you had just edited was missing from the grid until you reloaded the page. The library holds on to the cards it has already loaded so that coming back from a book leaves you where you were, and saving an edit was pulling the edited book straight out of that store — which is the right thing to do when a book is deleted, and the wrong thing here. The book still exists and still belongs in the list, and the only page the library asks for again on the way back is the one you were sitting on, so a book from any earlier page had nothing to bring it back. Where it did return, it returned as the very last card of everything loaded, which from the top of the library is indistinguishable from gone. An edited book now keeps its place in the list and shows its new title, author and series straight away, including on pages you have scrolled past. Reported by [@magdalar](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1169) ([#1169](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1169)).
+
+- **KOReader devices stopped recognising a book once its file changed on the server, and re-downloading it never helped.** Progress sync identifies a book by a fingerprint of the file's contents, and the server only knows the fingerprints of files it has actually served. The plugin was reading that fingerprint out of KOReader's own cache, which is stored per file location and survives the file at that location being replaced. So once a book's file changed on the server (a Calibre database rebuild, a metadata write-back, a re-import), the device kept reporting the fingerprint of a copy it no longer held, and the server logged `No book found for checksum`. Re-downloading the book made things worse rather than better, because each download registered one more fingerprint the device would never produce. The plugin now works the fingerprint out from the file it actually has, and falls back to the cached value only when that file cannot be read. Update the NextGen Progress Sync plugin to 4.1.23 on each device to pick this up. Reported by [@Metamatam](https://github.com/new-usemame/Calibre-Web-NextGen/issues/991) ([#991](https://github.com/new-usemame/Calibre-Web-NextGen/issues/991)).
+
+- **The edit pencil no longer sits on top of a book's series or author line, and "Read now" no longer breaks across two lines on a phone.** The bottom of each book card wasn't a real layout: the pencil floated over the card and room for it was reserved by padding the "Read now" label. That works only while the card is wider than the space being reserved — on a phone in Compact or Dense view the card is around 82–106 pixels and the reservation alone was 60, so the label wrapped, the row grew, and the pencil rode up into the line above it. Books with no readable format had no "Read now" at all, so the pencil landed directly on the series. The two controls now share one row, sized by the browser rather than guessed at, and on the narrowest cards the pencil scales down and the label gives way to its icon instead of being squeezed. Reported by rogovmtlz on Discord, [@iroQuai](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1166) and [@HLRobius](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1166) ([#1166](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1166), [#1112](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1112)).
+
+- **A book whose title, author or series contains one very long word no longer drags the page sideways on a phone.** The header column beside the cover is only about 217 pixels wide on a phone, and a word longer than that — a German compound title, a long transliterated name, a lengthy series title — ran straight past the edge and made the whole book page scroll horizontally. Those three lines now wrap mid-word when a word cannot fit on a line by itself; ordinary titles are unchanged, since wrapping still prefers to break between words ([#1178](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1178)).
+
+## [v4.1.22] - 2026-07-27
+
+### Changed
+
+- **The "read" mark on a book cover is now a green "Read" label at the bottom-left, instead of a small tick in the corner.** It was a 22-pixel checkmark circle in the top-right with no wording, which was easy to miss at a glance — the reporter, who reads in the light theme because of their eyesight, pointed out that the classic view's labelled green badge was far easier to spot. It now says what it means, sits where the classic one sits, and gets larger again on phones and tablets. The wording follows your language, so a German library reads "Gelesen" exactly as the classic view does. Reported by [@uschi1](https://github.com/new-usemame/Calibre-Web-NextGen/issues/351) ([#1117](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1117)).
+
+
+### Fixed
+
+- **Books whose language is written as `ger`, `fre` or `dut` now show that language instead of "Unknown".** A language can be recorded two ways in book metadata: `deu`/`fra`/`nld`, which is what Calibre normally writes, or `ger`/`fre`/`dut`, which is what library-catalogue records and some EPUB files carry. Only the first form was recognised, so a book using the second showed "Unknown" as its language on the book page and in the language list, and importing one could be rejected outright with "'ger' is not a valid language". Both forms are now accepted for all twenty languages where they differ — German, French, Dutch, Chinese, Czech, Greek, Icelandic, Persian, Welsh and the rest. Relatedly, whether a language counts as valid no longer depends on the language you read the interface in. The list of language names is translated separately for each interface language and is incomplete for most of them, and importing checked a book against that list, so a Greek book could be refused as invalid for someone using the site in Portuguese while importing normally for someone using it in English. Imports are now checked against the full list of languages instead. The log line this produced on every single lookup has also been lowered from an error to a warning, since a language code we don't recognise is a detail of the book's metadata and not a fault in the server ([#1109](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1109)).
+
+- **Two people using the library at once no longer break each other's pages.** The server kept one working copy of your library data and shared it across every request it was handling. As soon as any one page finished, it closed that copy, so any other page still being built lost the books it had already read and failed. In the log it showed up as `Instance ... is not persistent within this Session`, pointing at whatever the unlucky page happened to be doing at the time, which made it look like a different bug on every occurrence. It got likelier the busier the server was, so it hit big libraries, shared instances and anything running during an import hardest. Each request now keeps its own working copy ([#1150](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1150)).
+- **A page you are reading no longer breaks because a background job finished.** Duplicate scans, thumbnail generation, metadata backups and Hardcover syncs all share the server's connection to your library, and when one of them finished it could close that connection while a page you had open was still reading from it. The page then failed, usually with `Cannot operate on a closed database` in the log. It was intermittent by nature — it only bit when the timing overlapped, which is why a manual scan could break browsing once and then work fine on the next try. Background jobs and page loads now keep their own handle on the library, so one finishing can no longer interrupt the other ([#1121](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1121), reported downstream of [#1048](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1048) by [@auspex](https://github.com/auspex)).
+
+- **Your library keeps working when its extra fields can't be read.** Book pages, the books table and both search screens all ask the library for its custom-column definitions — the extra fields you can add to a book in Calibre. If that lookup failed because the library was mid-write, its folder had moved, or the definitions table wasn't there yet, those pages returned an error instead of simply leaving the extra fields out, even though the rest of the library was perfectly readable. Custom columns are supplementary, so these pages now load without them and note the reason in the log ([#1153](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1153)).
+
+- **A book that fails to convert now still lands in your library.** If CWA could not convert an incoming book to your target format — a big or image-heavy PDF that ran out of time, a file with internals Calibre chokes on, a format needing a plugin you don't have — the book was dropped altogether: no entry in the library, and the file gone from the ingest folder. The log even said `Successfully processed` on its way past, so nothing suggested a book had gone missing until you noticed it wasn't there. A failed conversion says nothing about whether the file is a readable book, and the two settings that decline to convert — auto-convert switched off, or the format on your do-not-convert list — already import the original, so this was inconsistent as well as lossy. The original is now imported whenever a conversion fails.
+
+  A long conversion needed a second fix to get there. Nothing inside the app limited how long a conversion could run; the only limit was the watchdog wrapped around the whole ingest step, and when that fired it killed the ingest outright, so none of the recovery above could happen — which is exactly what the reported 63MB PDF hit after 45 minutes. Conversions now have their own time limit set just inside the watchdog's, so running long ends as a normal failure and the book is imported in its original format instead of disappearing. Raising **Ingest Timeout** in CWA Settings raises both.
+
+  Two smaller things from the same report. The log now names the folder it keeps the copy in, `/config/processed_books/failed/`, where before it said only "failed backup" — a copy existed, but not where. And when a conversion overran, the service claimed the app "should have timed out internally", which was misleading advice about a limit that did not exist; it now points at the setting that does control it. Reported by [@auspex](https://github.com/auspex) ([#1094](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1094)).
+
+- **Opening your library no longer runs the same search twice.** Every visit to the library asked the server for the first page of books, then immediately asked for it again at a different size and threw the first answer away. Nothing looked wrong — the wasted answer never reached the screen — but on a large library that first page is the slowest query on it, and it was being run twice on every load, for every reader. The grid now waits until it knows how many columns it has before asking, so the page is fetched once ([#1144](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1144)).
+
+- **Book pages no longer scroll sideways on a phone when a book carries long subject tags.** Libraries catalogued with Library-of-Congress subject headings — "France -- History -- Revolution, 1789-1799 -- Fiction" and the like — carry tags wider than a phone screen, and the tag row would not break one onto a second line, so the whole book page could be dragged sideways. It hit anyone reading without an editor account, guests included, because the editing view already wrapped its tags. Long tags now wrap ([#1170](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1170)).
+
+- **The series line on a book cover is dark enough to read again.** The small series text under a title on each cover was styled with the muted grey the rest of the interface uses, and then faded a second time on top of that. The two together took it to a contrast of about 4:1 against the card, below the 4.5:1 that small text needs to stay legible, which made it hard to read for anyone whose eyesight or screen is less than ideal. The second fade is gone, so the line is the muted grey it was meant to be ([#1135](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1135)).
+
+## [v4.1.21] - 2026-07-25
+
+### Added
+
+- **The reading-progress export now includes each book's identifiers, so an external tracker can match on ISBN instead of guessing from the title.** `GET /kosync/export` previously handed out only title and author, which is ambiguous for reissues, translations and common titles, and left the receiving service to guess. Every exported book now carries an `identifiers` map holding whatever Calibre has for it (ISBN, Goodreads, Amazon, and any custom types), or an empty map when the book has none. Contributed by [@Kyraminol](https://github.com/Kyraminol) ([#1092](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1092)).
+
+### Fixed
+
+- **Uploading a new cover now shows the new cover.** Replacing a book's cover from the edit page appeared to do nothing — the image on the left kept showing the old one, so it looked like the upload had failed even though it had worked. The cover lives at a fixed address, so the browser kept serving the copy it already had. The preview now updates the moment the upload finishes. Reported by [@chloeroform](https://github.com/new-usemame/Calibre-Web-NextGen/issues/989) ([#989](https://github.com/new-usemame/Calibre-Web-NextGen/issues/989)).
+
+- **On a phone, the Edit button no longer sits on top of "Read now" on a book cover.** The label was clipped to "Read no…" because the pencil overlapped its tail — 52 pixels of it, on both phone and tablet widths. Both controls are permanently visible on a touch screen, so this was what every phone user saw rather than a hover quirk. The label now keeps clear of the button at every width, and cards you can't edit still centre it as before. Reported by [@Andrew-H2O](https://github.com/Andrew-H2O) ([#1112](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1112)).
+- **Search engines are now told not to index your library.** `robots.txt` pointed at a file that had never existed, so every install answered "not found" — inherited from upstream Calibre-Web, where it is also missing. A crawler that gets no answer falls back to its own rules and indexes whatever it can reach, which on a server with guest browsing enabled is your catalogue, and by extension what the people using it read. The server now returns a policy that asks crawlers to stay out. If you deliberately want your library indexed, put your own `robots.txt` next to `app.db` in the config folder and it will be used instead — no rebuild, and it survives upgrades ([#1104](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1104)).
+
+- **Books you email with "Send to Reader" now sync your reading position.** If you send books to your e-reader by email rather than downloading them, KOReader would push your progress and the server would quietly drop it — the position was saved but never attached to the book, so the library showed nothing and the log said `No book found for checksum`. The same book fetched over OPDS synced fine, which made it look like a device problem. The cause was on our side: the server recognises a book by fingerprinting the exact file it hands out, and it fingerprinted downloads but never the copy it emailed — which, with metadata embedding on, is a different file. Emailed books are now registered the same way downloads are, under both content and filename matching. Reported by [@uschi1](https://github.com/new-usemame/Calibre-Web-NextGen/issues/627) ([#627](https://github.com/new-usemame/Calibre-Web-NextGen/issues/627)).
+- **The quick tag box on a book page now suggests tags you already use.** Adding a tag from the book page offered no suggestions, so it was easy to type "sci-fi" once and "Sci-Fi" the next time and end up with two tags meaning the same thing — which is exactly what two people asked for after the full editor got suggestions and this field didn't. It now offers matching tags as you type, skips the ones the book already has, and still lets you type something new. Arrow keys move through the list, Enter picks, Escape closes. Reported by [@magdalar](https://github.com/new-usemame/Calibre-Web-NextGen/issues/741) ([#741](https://github.com/new-usemame/Calibre-Web-NextGen/issues/741), [#572](https://github.com/new-usemame/Calibre-Web-NextGen/issues/572)).
+
+- **When KOReader says "Server push failed", the server now records why.** Highlight sync gives the reader one message and no detail, and the server was writing nothing at all about it — a rejected push, a book it couldn't match, and a highlight it declined to store all left the log completely empty, so there was no way to tell them apart from the outside. Two of those cases even answered "success", which meant the reader reported the sync as fine while nothing had been saved. Every highlight sync now leaves a line naming the book and what happened to it — how many highlights were stored, deleted or dropped, and for a refusal, which field was wrong. Anyone chasing a highlight-sync problem can now get the answer from `docker logs`. Reported by [@iroQuai](https://github.com/iroQuai) ([#920](https://github.com/new-usemame/Calibre-Web-NextGen/issues/920)).
+
+- **Guests can open and read books again.** On a server with anonymous browsing enabled, a visitor who clicked "Read" got an error page in the classic view and was bounced back to the home page in the new interface — no book, no explanation. Three separate faults stacked up on that one click: the classic reader crashed before it could render, the new interface mistook "this visitor is a guest" for "this visitor's session expired" and signed them out, and the reader then waited forever for personal settings a guest never has. All three are fixed, and a guest now reads with the default appearance while signed-in readers keep their saved theme, font and position. Reported by [@bentsea](https://github.com/bentsea) ([#1074](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1074)).
+
+- **Author names in the reading-progress export no longer come out with a stray `|` where a comma belongs.** An author stored in Calibre as "William H. Keith, Jr." was exported as "William H. Keith| Jr.", because Calibre escapes a comma inside a single author name and `GET /kosync/export` handed the stored form out unchanged. Any service ingesting the export was matching against a name no catalogue lists. The rest of the app already un-escaped it; the export now does too.
+
+- **Firefox no longer draws permanent scrollbars down the side of the page.** Firefox 153 changed how it treats one of the scrollbar rules the app was using, and the effect landed the day people updated: bars that used to fade away when you stopped scrolling became fixed, always-on, and squeezed the content beside them. In the new interface that hit the sidebar and the Discover row; the classic theme had the same thing on both columns of every page. Both are fixed — the app now describes scrollbars using the standard properties, so Firefox goes back to its own fading scrollbars, and the slim dark styling is unchanged in other browsers. Reported by [@chloeroform](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1089) ([#1089](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1089)).
+
+- **Adding the library to an iPhone or iPad home screen now gives you the app icon instead of a screenshot of the page.** Every page offered iOS an `.ico` file as its home-screen icon, and described it as a size that file does not contain. iOS cannot use an `.ico` there, so it gave up and used a thumbnail of whatever page you happened to be on. The correctly sized icon had been sitting in the app unused the whole time; every page now points at it, and the same fix applies to the new interface and to servers running behind a reverse proxy on a sub-path.
+
+### Removed
+
+- **The two leftover app icons that nothing used are gone.** `cps/static/icon.png` and `icon.svg` were the icons used before `favicon.ico` replaced them, and nothing had pointed at them since. They were still being shipped in every release, so every download carried about 29 KB of files no browser ever asked for. Reported by [@chloeroform](https://github.com/chloeroform) ([#1095](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1095)).
+
+### Changed
+
+- **The Russian interface is now complete — the last two English strings are translated.** The "Support Calibre-Web NextGen" link added to the user menu in v4.1.20 was the only text left untranslated in Russian, so it showed in English next to an otherwise fully Russian menu. Russian is now the only language in the app with every string translated and nothing falling back to English. Contributed by [@standhaftsohnsergius](https://github.com/standhaftsohnsergius) ([#1088](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1088)).
+
+## [v4.1.20] - 2026-07-24
+
+### Added
+- **The classic interface now has a way to support the project.** There was no link anywhere in the classic UI — only the new interface had one — so anyone who wanted to chip in had to go looking for it. There is now a "Support Calibre-Web NextGen" entry in the user menu, in both the default and caliBlur themes.
+
+### Fixed
+
+- **The new UI no longer signs you out when a request doesn't make it through.** Clicking between shelves could spin and then drop you on the sign-in page, and signing back in didn't help for long — "remember me" included. The new UI treated any request that failed to reach the server as proof your session had expired, and it responded by ending the session for real, so one dropped request on a busy or slow server logged you out for good. It now checks whether you're actually still signed in before doing anything, and a request that simply didn't get through is reported as an error instead. Sessions that genuinely have expired still return you to the sign-in page as before. Reported by [@mrfearless](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1067) ([#1067](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1067)).
+- **The edit page no longer jumps around when you rate a book.** On the new UI's edit page, the Languages field was 8 pixels wider while a book was unrated and snapped back the moment you clicked a star, so the row visibly shifted every time the rating changed. The stars now take the same space in both states. Reported by [@KucharczykL](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1064) ([#1064](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1064)).
+- **Star ratings can be set again on the new UI's edit page.** Clicking a star did nothing on an unrated book, and wiped the rating on a book that already had one — so there was no way to rate a book from the editor at all. Clicking now sets the rating you aimed at (half-stars included), and it saves with the rest of the form. Reported by [@KucharczykL](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1061) ([#1061](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1061)).
+- **Faster startup on large libraries.** On a big library the container could sit for several minutes on boot before the app came up — the startup step that locates your library and settings database scanned every file under `/config` and `/calibre-library` on each start. It now checks the usual location first and only falls back to a full scan when a database isn't where it's expected, so most installs boot in seconds. Diagnosed and first patched by [@chloeroform](https://github.com/chloeroform) ([#1022](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1022), [#1075](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1075)).
+
+### Changed
+
+- **The new UI now reads fully in Russian.** The duplicate-scan controls added in v4.1.19 and the annotation-sync task labels had no Russian translation yet, so Russian users saw those in English. They are now translated, along with a spelling correction in the Kobo delete warning. Contributed by [@standhaftsohnsergius](https://github.com/standhaftsohnsergius) ([#1058](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1058)).
+- **Brazilian Portuguese now covers the new UI.** Large parts of the new interface — the cover picker, smart shelves, search filters and the sign-in screen — had no Brazilian Portuguese translation and fell back to English. 106 of those strings are now translated, and the smart-shelf button reads "Criar estante inteligente" so it matches the word used for shelves everywhere else. Contributed by [@pedronora](https://github.com/pedronora) ([#1072](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1072)).
+
+## [v4.1.19] - 2026-07-21
+
+### Changed
+
+- **The new UI now reads in Brazilian Portuguese.** Around 120 strings added in recent releases had no pt-BR translation yet, so Brazilian Portuguese users saw them in English — reading progress, the cover picker, the account and profile actions, and most of the task and error messages. All of them are now translated, along with a handful of corrections to existing wording. Contributed by [@pedronora](https://github.com/pedronora) ([#1021](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1021)).
+
+- **The container no longer re-installs Calibre on every start.** Each boot ran a Calibre installation step, on a container that already had Calibre in it — about 12 seconds of a one-minute startup on the hardware where this was reported, roughly two on a fast machine. The binaries did ship in the image; what was missing were the shortcuts that let the startup check find them, so the check failed and the install ran again. Those shortcuts are now built into the image, the check passes, and the step finishes in well under a second. Nothing about how Calibre itself works changes, and the step still repairs an image that turns up without them. Reported and originally patched by [@chloeroform](https://github.com/chloeroform) ([#875](https://github.com/new-usemame/Calibre-Web-NextGen/issues/875), [#1014](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1014)).
+
+### Added
+
+- **Smart shelves can be marked for Kobo sync from the new UI.** Ordinary shelves have had an "Enable Kobo sync" button on the shelf page since the new UI arrived; smart shelves did not, so the only way to set it was to open the rule editor and re-save the whole shelf. The button is now on the smart-shelf page too, next to Edit and Duplicate. It appears when your server has Kobo sync on and an admin has enabled "Sync Magic Shelves to Kobo", so it never shows up as a control that cannot do anything. Reported by [@auspex](https://github.com/auspex) ([#867](https://github.com/new-usemame/Calibre-Web-NextGen/issues/867), [#870](https://github.com/new-usemame/Calibre-Web-NextGen/issues/870)).
+
+### Fixed
+- **You can run a duplicate scan from the new UI again, and the Admin panel's duplicate entry now opens the settings.** The new interface had no way to start a duplicate scan at all: the button lives on the classic duplicates page, which the new one replaces, and the empty "a full scan is needed" notice told you to run it from CWA settings — a page that has no such button. The Duplicates page now has its own "Scan for duplicates" button that starts the scan in the background and tells you when it's queued. Separately, the Admin panel's "Duplicate Books" row opened the same page as the sidebar link, so it did nothing new; it now opens the duplicate-detection settings, where the matching rules, scan schedule and automatic-resolution options are. Reported by [@auspex](https://github.com/auspex) ([#1048](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1048)).
+
+- **Anonymous browsing works again in the new UI.** With "Enable Anonymous Browsing" turned on, visitors were still stopped by a sign-in screen and could not reach the library at all — the classic view let them straight in, so the only way round it was to switch back. The new UI asked the server who you were, the server refused to answer for a guest, and the UI took that as "not allowed in" even though every other request would have been served. Guests now reach the library, and the account menu offers them a Sign in link instead of a sign-out and an account page they could not open. Sites without anonymous browsing enabled are unaffected and still require a login. Reported by [@bentsea](https://github.com/bentsea) ([#1023](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1023), [#1045](https://github.com/new-usemame/Calibre-Web-NextGen/issues/1045)).
+
+- **Library sorting no longer merges distinct letters in Russian, Ukrainian, Greek and Japanese libraries.** A recent diacritic fix stripped accent marks from every alphabet, so Й and И, Ї and І, ά and α, and が and か each collapsed into a single letter in the book list, the A–Z filter and OPDS feeds. Accent folding now applies only to Latin text. ([#521](https://github.com/new-usemame/Calibre-Web-NextGen/issues/521))
+
+- **Smart-shelf pages now warn you when a Kobo-sync mark isn't doing anything.** Marking a shelf for Kobo sync has no effect while your account is still set to sync your whole library to the device. Ordinary shelves already explained this; smart shelves didn't. The same note, and its one-click "Sync only my selected shelves" button, now appear on the smart-shelf page too. Originally reported by [@auspex](https://github.com/auspex) ([#866](https://github.com/new-usemame/Calibre-Web-NextGen/issues/866)).
+
+- **The web interface no longer checks for duplicate books every 2.5 seconds, all day, on every open tab.** Any page you left open kept asking the server whether duplicates had been found — around 1,400 requests an hour per tab, on a library where nothing was happening. It filled up reverse-proxy logs and did needless work on the server. The check now runs when a page loads, when you come back to a tab, and while a duplicate scan is actually running (backing off as the scan goes on) — and stops as soon as there is nothing left to wait for. The duplicates badge and notification still appear on their own when a scan finishes. Reported by [@blurrycontour](https://github.com/blurrycontour) ([crocodilestick/Calibre-Web-Automated#1288](https://github.com/crocodilestick/Calibre-Web-Automated/issues/1288)), with a patch proposed by [@budget-coder](https://github.com/budget-coder) ([#1018](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1018)).
+
+- **KOReader highlight syncs no longer say "Server push failed", and the whole server no longer freezes while a highlight is sent to Hardcover.** With "Sync Kobo annotations to Hardcover" turned on, every highlight in a book was sent to Hardcover one at a time while your device waited, and the server stopped answering *anything* — other people's page loads included — for about ten seconds per highlight. A book with a few highlights blew past the reader plugin's own time limit, so the device reported a failure for a sync the server had actually saved, and long freezes could make the container's own health check give up and restart it. Highlights are now saved and confirmed to your device immediately, and the Hardcover half runs in the background, where a slow or unreachable Hardcover can't hold anything up. Measured on the same machine: sending three highlights went from 30.2s to 0.13s, and an unrelated page load during that sync from 29.0s to 0.01s. Reported by [@iroQuai](https://github.com/iroQuai) ([#920](https://github.com/new-usemame/Calibre-Web-NextGen/issues/920), [#699](https://github.com/new-usemame/Calibre-Web-NextGen/issues/699)).
+
+- **Kobo sync no longer occasionally un-downloads books from a magic shelf and takes your highlights with them.** If you sync only selected shelves and one of them is a magic shelf, a book you already had on the device could sometimes come back with the download arrow on it; re-downloading it lost the annotations and highlights you had made. The sync was working out which books belong to a magic shelf by loading each book's full record, and if the library database happened to be mid-rewrite at that moment — which the automatic ingest does routinely — a few books quietly failed to load and were treated as "no longer on the shelf", so they were archived off the device. Shelf membership is now read from the shelf's own book list, which does not depend on the library database being readable at that instant. Reported by [@TheDarkSpock](https://github.com/TheDarkSpock) and [@bigbold1023](https://github.com/bigbold1023) ([crocodilestick/Calibre-Web-Automated#1307](https://github.com/crocodilestick/Calibre-Web-Automated/issues/1307)).
+
+## [v4.1.18] - 2026-07-20
+
+### Added
+
+- **Export all your KOReader reading progress as JSON.** A new read-only endpoint, `GET /kosync/export`, returns every book you have reading progress for — Calibre book id, title, authors, percentage, and when you started and last updated it — so you can feed your progress into another service (for example a unified media tracker). It authenticates the same way as the other KOReader sync endpoints (HTTP Basic, app passwords supported) and only ever returns your own progress, limited to books you're allowed to see. Example: `curl -u 'user:APP_PASSWORD' https://your-instance/kosync/export`. Contributed by @Kyraminol (#978).
+
+### Changed
+
+- **The new UI is fully translated into Russian again.** A dozen strings added in recent releases had no Russian yet, so Russian users saw them in English — among them the account and Kobo shelf-sync settings, the format picker and converter, and the "Something went wrong" error screen. All of them now read in Russian. Contributed by [@standhaftsohnsergius](https://github.com/standhaftsohnsergius) ([#1012](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1012)).
+
+- **Startup logs now show where the time goes.** If your container takes a long time to come up, `docker logs --timestamps <container>` used to show long unexplained gaps, because two of the startup steps never said when they began — you couldn't tell whether a step was running slowly or hadn't started yet. The library-mount step and the web server now both announce themselves as they start, so every second of boot is attributable to a named step. Reported and originally patched by [@chloeroform](https://github.com/chloeroform) ([#1002](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1002)), while investigating slow startup for [#868](https://github.com/new-usemame/Calibre-Web-NextGen/issues/868).
+
+### Fixed
+
+- **Marking a shelf for Kobo sync now actually works — and the new UI tells you what else it needs.** Turning on "Kobo sync" for a shelf does nothing until your account is also set to sync only selected shelves; until now nothing said so, so a device would keep paging through the entire library instead of settling on the shelf. The shelf page now says it right where you make the mark, with a one-click switch and a note that books off the shelf leave the device but stay in your library. Separately, turning that account setting on used to leave your reader syncing everything anyway — the new UI skipped the step that tells the device to drop the shelves you are no longer syncing, and the step itself worked against the sync rather than with it: it quietly removed the server-side record of what your device already had, which is the only thing the next sync uses to tell the reader to let those books go. So the books stayed on the device permanently, and were hidden from your library here into the bargain. The next sync after you turn the setting on now removes exactly the books that are not on a shelf you selected, and leaves everything else — on the device and in your library — alone. Reported by [@auspex](https://github.com/auspex) ([#866](https://github.com/new-usemame/Calibre-Web-NextGen/issues/866)).
+
+- **Switching a user to "sync only selected shelves" from the admin user list now takes effect properly.** Admins can flip that Kobo setting from the column in the user table as well as from the user's own settings page, but only the settings page told the reader to drop the shelves it should no longer be syncing — set from the table, the device kept every collection until someone toggled it again from the other screen. Both routes now do the same thing, whether you change one user or select several at once. Saving from the user table also tells you when a save fails instead of reporting success and quietly discarding it. Originally patched by [@Sanjays2402](https://github.com/Sanjays2402) ([#1010](https://github.com/new-usemame/Calibre-Web-NextGen/pull/1010)), following on from [#866](https://github.com/new-usemame/Calibre-Web-NextGen/issues/866).
+
+- **A page that hits an error no longer blanks the whole new UI.** If anything went wrong while a page was drawing — a smart shelf that would not open, or a reader whose files could not be fetched after an upgrade — the new UI went completely blank. There was no message and no way back, so the only escape was to close and reopen the browser. Any such error is now caught and shown as a short "Something went wrong" screen with **Reload** and **Back to library** buttons, plus the technical detail if you want to include it in a bug report. Navigating away clears it. Reported by [@monimkxl-web](https://github.com/monimkxl-web) ([#855](https://github.com/new-usemame/Calibre-Web-NextGen/issues/855)).
+
+- **Book covers no longer blend into the page.** A cover whose own artwork background happens to match your theme's background used to lose its edges and look like it was floating loose on the page. Every cover now has a thin outline in your theme's colour — in the library grid, on the book page, in the Discover and "More by this author" strips, in the table view, and in the duplicate list. Reported and originally patched by [@chloeroform](https://github.com/chloeroform) ([#987](https://github.com/new-usemame/Calibre-Web-NextGen/issues/987)).
+
+## [v4.1.17] - 2026-07-19
+
+### Added
+
+- **Series name and number are back under the book covers in the new UI.** If your library is organized into series, each book card in the library, search results, and shelves now shows its series and position (for example "Dune #2") under the title and author, so you can see at a glance which series a book belongs to without opening it. The series-heavy library view already showed the position badge; this restores the series name that the classic view had. Requested by several users through the in-app feedback form ([#657](https://github.com/new-usemame/Calibre-Web-NextGen/issues/657)).
+
+### Changed
+
+- **Convert on the book edit page now offers a dropdown of valid target formats instead of a free-text box.** The control reads "Convert from [EPUB] to [MOBI]", the source list is limited to formats the configured converter can read, and the target list excludes the already-selected source.
+- **Faster container startup, less disk churn.** On every boot the container was re-setting ownership across the entire application tree — around 1,800 files — which took anywhere from a couple of seconds to half a minute depending on your hardware, and on some storage back-ends copied every one of those files into the container's writable layer. The application code is read-only and already readable by everyone, so almost none of that work was needed. Startup now re-owns only the handful of folders the app actually writes to (metadata change logs and export temp), leaving the static code untouched ([#941](https://github.com/new-usemame/Calibre-Web-NextGen/issues/941)). Reported by @auspex and @chloeroform.
+
+### Fixed
+
+- **The Library remembers your sort order and read filter after a refresh.** In the new UI, changing the Library sort (for example to "Author A–Z") or the read-status filter (Unread/Read) no longer resets to the default when you reload the page — your choice is kept per browser and restored on the next visit. Series, author, and other scoped views keep their own natural ordering as before. Reported by @standhaftsohnsergius ([#640](https://github.com/new-usemame/Calibre-Web-NextGen/issues/640)).
+
+- **“Read now” actions now form a straight bottom row across New UI book cards on iPad and other touch devices.** Short titles reserve the same two-line space as long ones, while shelf removal and quick edit are no longer hidden behind hover on touch hardware. Desktop keeps its uncluttered hover treatment, with keyboard focus revealing the actions. Thanks @Andrew-H2O (#863).
+
+- **Dismissing the duplicate-scan setup notice no longer fails silently.** On a standard container, clicking to dismiss the one-time "run a full duplicate scan" notice returned a server error and the notice kept coming back, because the app tried to record the dismissal in a location it isn't allowed to write to. The dismissal is now stored on your config volume like other per-user settings, so it sticks and survives upgrades ([#992](https://github.com/new-usemame/Calibre-Web-NextGen/issues/992)).
+
+## [v4.1.16] - 2026-07-17
+
+### Added
+
+- **You can now support CWNG development from the app** — announcements queue in the top banner, and clicking anywhere on the Ko-fi message opens Ko-fi and dismisses it; dismissals are remembered. A Support on Ko-fi link is also available in the Help menu.
+
+### Fixed
+
+- **GitHub releases include the KOReader sync plugin again.** The
+  `cwasync.koplugin.zip` download disappeared after v4.1.11 even as three plugin
+  fixes shipped, so people installing from the release page could not get the
+  current plugin. v4.1.16 restores the ready-to-install archive and identifies
+  the bundled plugin as version 4.1.16. Thanks to @KucharczykL for flagging the
+  missing asset in [#400](https://github.com/new-usemame/Calibre-Web-NextGen/issues/400).
+
+- **Brazilian Portuguese now covers ~150 more of the interface.** Strings across the reader, shelves, and admin screens that still showed in English — including the "New" badge — now appear in Portuguese, and four entries that displayed the wrong text are corrected ("Shelf duplicated successfully" had been showing the message for deleting users; "Read Status" now reads "Status de leitura"). Translation work by @pedronora ([#949](https://github.com/new-usemame/Calibre-Web-NextGen/pull/949)).
+
+- **Russian is now fully translated.** The last 48 English strings — renaming a tag and its error messages, smart-shelf rule failures, page-not-found and page-load errors, and the Hardcover token-file notice — now appear in Russian, and a fuzzy entry on the Hardcover notice is confirmed. Translation update by @standhaftsohnsergius ([#970](https://github.com/new-usemame/Calibre-Web-NextGen/pull/970)).
+
+## [v4.1.15] - 2026-07-17
+
+### Fixed
+
+- **KOReader stopped seeing new versions of the sync plugin.** If you update the
+  plugin from inside KOReader — through Updates Manager or appstore.koplugin —
+  the newest version it offered was the one from 13 July, even though three
+  plugin fixes have shipped since: highlights and notes syncing into your
+  library, highlight deletions syncing to the server, and a guard that stops a
+  device deleting highlights it never had. The plugin releases those tools read
+  had quietly stopped being published, so the fixes were in the server but never
+  reached the device. The current plugin is published now, and publishing it is
+  no longer a manual step that can be missed. If you install the plugin by
+  downloading it from your own server's KOReader page, nothing changed for you —
+  that copy was always current. Thanks to @KucharczykL for spotting it and to
+  @filiporlo for #400.
+
+- **Books with two or more authors were hard to read in the new UI.** Authors were separated
+  with a comma — but an author's name can contain a comma itself ("Dumas, Alexandre"), so
+  two authors came out as "Dumas, Alexandre, Maquet, Auguste" and you could not tell where
+  one person ended and the next began. Authors are now separated with "&", the same way the
+  classic interface, Calibre itself, and the new UI's own edit box ("Authors (separate with
+  &)") have always done it — so the book page, the library grid and the table view now agree
+  with the edit form instead of contradicting it. Tags, languages and publishers are
+  unaffected and still use commas. Thanks to @chloeroform for the report.
+
+- **New accounts ignored the default theme you picked in Admin.** Whichever theme an admin
+  chose under Admin → Theme, some new accounts still started on Dark. Which accounts
+  depended on how they signed up: people who registered themselves through the new UI got
+  it wrong only on servers upgraded from an older build, while accounts created by OAuth,
+  LDAP import, or an external/proxy login always got Dark no matter what you had set —
+  those three still carried a hardcoded default from back when Light was removed, and were
+  never updated when the six themes returned. Admin-created accounts were always fine, so
+  the same setting could produce two different results on one server. All seven ways an
+  account can be created now seed the theme you configured.
+
+- **"Change cover" made the whole server unreachable until it finished.** Opening the
+  cover picker on one book froze every other page for everyone using the server — up to
+  about 12 seconds, however long the slowest metadata source took to answer. The same
+  freeze hit the "Search metadata" button on the edit page. Measured on a test library: a
+  book page that normally answers in 30ms took 11.4 seconds while a cover search ran; it
+  now answers in well under a quarter second, and the cover search itself is no slower.
+  Thanks to @darkmatterpelican for reporting it in #954.
+
+- **Setting a default library view turned your library into the search page.** After saving
+  a default view, the library home showed the "Advanced search" form pinned above the books,
+  the page was retitled "Advanced search", and the library heading, its actions and the
+  Discover strip disappeared. Your library now stays your library — it simply shows the
+  books your default view selects, with a note saying so and a "Show all books" link to see
+  everything again. Reported by @chloeroform.
+
+- **Automatic duplicate resolution never ran if you set a cooldown.** Turning on the
+  cooldown ("wait N minutes between automatic resolutions") stopped automatic duplicate
+  resolution from running at all, and the log reported a wait of about four hours
+  counting up rather than down. Two separate causes: the cooldown you typed was thrown
+  away and replaced with one minute, and the clock comparison mixed your local time with
+  UTC, so the wait never elapsed. If your server runs east of UTC the opposite happened —
+  the cooldown was ignored and resolution ran on every scan. Both are fixed and your
+  existing resolution history stays intact. Thanks to @jdbway, who diagnosed both causes
+  and pinpointed the exact lines in #944.
+
+- **Startup no longer sets permissions on your Calibre library twice.** Every container
+  start walked the whole library once from a hardcoded list and again from `dirs.json`,
+  and re-walked a folder inside `/config` that had already been covered. Each folder is
+  now visited once, which shortens startup on large libraries. Thanks to @chloeroform for
+  spotting it in the startup log and measuring it.
+
+- **Russian screen readers announced the reader's progress as "Прочитано: 45% r"** — a
+  stray letter left over from the English "read". It only ever reached people using a
+  screen reader, since the text is spoken rather than drawn on screen. Brazilian
+  Portuguese was already correct and is unchanged.
+
+## [v4.1.14] - 2026-07-16
+
+### Added
+
+- **You can now hide books from your personal library in the new interface without deleting them or affecting anyone else.** Hide/Unhide lives beside Delete on book details, and View settings can reveal clearly marked hidden books whenever you want one back. The feature is on by default for new installations; upgrades preserve the admin's existing **Allow users to hide books** switch, which is the kill switch to check if Hide is absent.
+
+### Fixed
+
+- Translated entity pages now say “Show all authors/tags/…” in the signed-in
+  user's language instead of leaking the English route segment, and locale-
+  sensitive search labels now lowercase using the app language rather than the
+  browser's language. Most-downloaded lists also remain usable for libraries
+  large enough to exceed SQLite's single-query parameter limit.
+
+- Brazilian Portuguese users now see more of the New UI in Portuguese,
+  including book actions, upload feedback, favorites, and hide/archive status;
+  stale catalog entries and misleading action/toast wording were corrected
+  during adoption. Translation update by @pedronora (#865).
+
+- Russian users now see the newly added New UI controls, smart-shelf date
+  filters, theme choices, upload flow, and accessibility announcements in
+  Russian instead of English fallback text. Translation update by
+  @standhaftsohnsergius (#895), with terminology corrections during adoption.
+
+- New UI translation updates no longer manufacture fuzzy guesses that look
+  complete but disappear at runtime. Legacy SPA guesses are now an explicit
+  untranslated review queue, an all-locale gate prevents fuzzy entries from
+  returning, and reviewed French, Russian, German, and Hungarian navigation,
+  shelf, status, error, and accessibility text now renders in those languages.
+  Built-in smart-shelf names also follow the signed-in user's language without
+  renaming the shelf (#879, #886).
+
+- Hardcover setup no longer hides token status behind a disabled sync switch,
+  points secret-file users at the wrong environment variable, or shows two
+  conflicting enable checkboxes. One server-wide switch now controls both
+  reading-progress sync and scheduled Hardcover ID fetching, existing enabled
+  installations are preserved during migration, and compose deployments can
+  manage it with `HARDCOVER_SYNC_ENABLED`. Startup logs report enabled/token
+  presence and their sources without exposing the token. ([#897](https://github.com/new-usemame/Calibre-Web-NextGen/issues/897), [#898](https://github.com/new-usemame/Calibre-Web-NextGen/issues/898), [#899](https://github.com/new-usemame/Calibre-Web-NextGen/issues/899), [#900](https://github.com/new-usemame/Calibre-Web-NextGen/issues/900))
+
+- **Classic catalog cards now use the same read checkbox state as book details:**
+  checked means read and empty means unread, while the tooltip still names the
+  action clicking will perform. Thanks @darkmatterpelican for the cache-free,
+  list-versus-detail reproduction (#771).
+
+- **Dismissing the classic-view “Try the new UI” banner now keeps it dismissed
+  after updates.** It is a one-time adoption cue, not a What's New notice, so a
+  previous version-specific dismissal is migrated to one durable browser choice.
+  Thanks @darkmatterpelican (#907).
+
+- **Advanced server settings now say before you click that they open in the
+  classic view.** Those deep configuration pages intentionally remain in the
+  proven server-rendered interface during the hybrid cutover; the New UI no
+  longer makes that transition look accidental. Thanks @HLRobius (#909).
+
+- **Series, tag, author, publisher, and language pages now put their real name
+  in the browser tab.** Direct links previously captured the `…` loading state
+  before the entity query finished and never refreshed it. Thanks
+  @chloeroform (#892).
+
+- **Tags can now be renamed from their New UI page.** Editors previously reached
+  a read-only tag page with no rename action; the corrected name now updates the
+  shared tag in the library and every linked book. Thanks @chloeroform (#914).
+
+- **Signing in through the new interface now opens the requested page instead of showing “This page doesn't exist here.”** Password and magic-link logins honor safe same-site destinations, fall back to the library when no destination was supplied, preserve reverse-proxy subpaths, and reject links that try to send the browser to another site.
+
+- **Syncing highlights from a second KOReader device no longer wipes the
+  highlights from your first one.** Opening a book on another device could
+  silently delete every highlight the other device had made, permanently and
+  with no error — a later sync never brought them back. Deleting a highlight on
+  a device still removes it everywhere, which is what this path is for; the
+  device now says which highlights the user deleted instead of the server
+  guessing from what a sync left out. Caught before release, so no published
+  version ever shipped it (#920).
+
+- **Deleting a KOReader highlight now actually syncs.** The fix released for
+  this in v4.1.13 never reached the server: the plugin set the field, but its
+  request spec did not list it, so it was dropped before the request was sent
+  and the deleted highlight stayed in your library. Update the plugin to
+  4.1.14 (Highlight sync → the plugin ships with this release) for device
+  deletions to sync (#905, #906).
+- Admin → Theme no longer says "Settings saved." and then changes nothing. The
+  picker stored its choice in an old numbering the theme system stopped reading,
+  so "Light" always came back dark. It is now the default theme for **new
+  accounts**, it offers every theme (System, Light, Dark, Sepia, High contrast,
+  Midnight) instead of just two, and a "Light" you saved earlier is honoured
+  rather than discarded. Your own theme stays where it belongs, under Account →
+  Theme. Thanks @auspex for reporting it and pushing back when the first fix
+  missed the part you filed about.
+
+- KOReader progress now appears on both classic and new book pages even when
+  the book already had a read/unread record before its first matched sync. The
+  devices could exchange positions while the web page showed no “KOReader
+  Progress” entry because that existing-row path never created the separate
+  bookmark state the pages display. This is a server-side fix; no device plugin
+  update is required. Reported and carefully re-tested by @uschi1 (#627).
+
+- **Signing out no longer drops a browser that prefers the New UI onto the
+  classic login page.** The anonymous login state now honors the same durable,
+  per-browser interface choice as the signed-in library, while new browsers,
+  non-HTML clients, disabled-SPA instances, and reverse-proxy subpaths keep
+  their existing behavior. Thanks to @iroQuai for reporting the logout gap
+  after the separate #807 login-label fix. ([#908](https://github.com/new-usemame/Calibre-Web-NextGen/issues/908))
+
+- The classic smart-shelf editor now actually offers working “In the past N
+  days” and “Not in the past N days” choices for Publication Date and Date
+  Added. Both editors now read the same rule schema, preventing fields and
+  operators from silently drifting apart again. Reported by @Glennza1962
+  ([#467](https://github.com/new-usemame/Calibre-Web-NextGen/issues/467)).
+- KOReader: deleting a highlight on your device now removes it from Calibre-Web
+  NextGen too. Previously the highlight stayed in the book's highlights list
+  forever, however many times you synced. Reported by @iroQuai (#905). Update the
+  NextGen Progress Sync plugin on your device to pick this up.
+
+## [v4.1.13] - 2026-07-14
+
 ### Added
 
 - **Metadata searches for English and Dutch books can now find Goodreads and bol.com results after you opt in to their clearly labeled best-effort providers.** Both are off by default, require no API key, use hard request timeouts, and leave other enabled sources working if either website blocks a request or changes its pages. ([#303](https://github.com/new-usemame/Calibre-Web-NextGen/issues/303), [#315](https://github.com/new-usemame/Calibre-Web-NextGen/issues/315))
@@ -33,11 +555,13 @@ is for things you can see or feel when running the app.
 
 ### Fixed
 
+- The Fetch Metadata window's Keys panel now shows Hardcover as "Configured" when the token comes from the `HARDCOVER_TOKEN` environment variable or a `HARDCOVER_TOKEN_FILE` secret, instead of claiming no key was set. Searches worked the whole time — only the badge was wrong, which made a working setup look broken. ([#896](https://github.com/new-usemame/Calibre-Web-NextGen/issues/896))
 - Hardcover auto-fetch now records what each run did, so the Stats & Activity page's Hardcover section shows the books processed and matched instead of staying blank. Runs still finished their work before, but every one of them logged "Error saving stats to database" and saved nothing. ([#876](https://github.com/new-usemame/Calibre-Web-NextGen/issues/876))
 - Changing one classic-reader appearance control no longer erases the user's other saved reader settings.
 - The classic book page's favorite star now changes immediately after a click instead of waiting for a reload, because object-shaped action responses no longer crash the shared flash-message handler. ([#880](https://github.com/new-usemame/Calibre-Web-NextGen/issues/880))
 - Smart-shelf moving date windows are now available in the new interface's rule builder—not only the classic builder—with Publication Date and Date Added fields and day-based operators. ([#467](https://github.com/new-usemame/Calibre-Web-NextGen/issues/467))
-- Reload metadata now uses the same format-aware parser as upload, so PDF, FB2, comic, audio, EPUB, and KEPUB files no longer fail through an EPUB-only path; editors can also run it from the new book page. ([#877](https://github.com/new-usemame/Calibre-Web-NextGen/issues/877))
+- Reload metadata now reads PDF, FB2, comic, audio, EPUB, and KEPUB files instead of failing through an EPUB-only path, and applies only the details a file actually contains — a book whose file carries no title or author keeps the title and authors you curated instead of being renamed after its filename. Editors can also run it from the new book page. ([#877](https://github.com/new-usemame/Calibre-Web-NextGen/issues/877))
+- Uploading a PDF now picks up the author recorded inside the file. PDFs without an XMP block — most of them — previously imported as "Unknown" even when the file said who wrote it. ([#877](https://github.com/new-usemame/Calibre-Web-NextGen/issues/877))
 
 ## [v4.1.12] - 2026-07-13
 

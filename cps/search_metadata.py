@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # See CONTRIBUTORS for full list of authors.
 
-import concurrent.futures
+import functools
 import importlib
 import inspect
 import json
@@ -18,6 +18,7 @@ from flask_babel import get_locale
 from sqlalchemy.exc import InvalidRequestError, OperationalError
 from sqlalchemy.orm.attributes import flag_modified
 
+from cps.services import parallel
 from cps.services.Metadata import Metadata
 from cps.services.cover_booster import boost_covers
 from . import config, constants, logger, ub, web_server
@@ -150,6 +151,11 @@ PROVIDER_KEY_REGISTRY = {
     "hardcover": {
         "name":   "Hardcover",
         "config": "config_hardcover_token",
+        # Optional: a ConfigSQL method that resolves the key from every
+        # supported source, not just the column. HARDCOVER_TOKEN and
+        # HARDCOVER_TOKEN_FILE are deliberately never persisted to the
+        # column, so the column alone under-reports them — fork #896.
+        "resolver": "resolved_hardcover_token",
         "signup": "https://hardcover.app/account/api",
         "help":   "Free Hardcover account; click 'API Tokens' on your profile page.",
     },
@@ -159,6 +165,18 @@ PROVIDER_KEY_REGISTRY = {
         "signup": "https://console.cloud.google.com/apis/library/books.googleapis.com",
         "help":   "Enable 'Books API' in any Google Cloud project, then create an API key under Credentials.",
     },
+    "comicvine": {
+        "name":   "ComicVine",
+        "config": "config_comicvine_api_key",
+        # Resolver, not the raw column: COMICVINE_API_KEY and
+        # COMICVINE_API_KEY_FILE are never persisted to the column, so the
+        # column alone under-reports them — same shape as Hardcover (#896).
+        "resolver": "resolved_comicvine_api_key",
+        "signup": "https://comicvine.gamespot.com/api/",
+        "help":   "Optional. ComicVine works without a key on a shared one that "
+                  "every install sends, so it can hit the rate limit. A free key "
+                  "gives you your own quota.",
+    },
 }
 
 
@@ -167,6 +185,20 @@ def _is_admin_user() -> bool:
         return bool(current_user.role_admin())
     except Exception:
         return False
+
+
+def _provider_configured(spec) -> bool:
+    """True when a provider has a usable key, from any source it supports.
+
+    Single source of truth for the Keys panel badge. A provider may name a
+    ``resolver`` — a ConfigSQL method that also consults env / secret-file
+    sources — in which case asking the raw config column would under-report
+    a key that the provider itself resolves and uses (fork #896).
+    """
+    resolver = getattr(config, spec.get("resolver") or "", None)
+    if callable(resolver):
+        return bool(resolver())
+    return bool(getattr(config, spec["config"], None))
 
 
 @meta.route("/metadata/keys")
@@ -180,11 +212,10 @@ def metadata_keys():
     payload = []
     can_edit = _is_admin_user()
     for pid, spec in PROVIDER_KEY_REGISTRY.items():
-        configured_value = getattr(config, spec["config"], None)
         payload.append({
             "id":         pid,
             "name":       spec["name"],
-            "configured": bool(configured_value),
+            "configured": _provider_configured(spec),
             "signup":     spec["signup"],
             "help":       spec["help"],
             "can_edit":   can_edit,
@@ -221,7 +252,11 @@ def metadata_keys_save(prov_id):
     except Exception as exc:
         log.error("Failed to save API key for %s: %s", prov_id, exc)
         return make_response(jsonify({"error": "save failed"}), 500)
-    return make_response(jsonify({"id": prov_id, "configured": bool(value)}))
+    # Ask the same resolver the read path uses: clearing the admin field
+    # while HARDCOVER_TOKEN is set leaves the provider working, so the badge
+    # this response drives must not claim otherwise — fork #896.
+    return make_response(jsonify({"id": prov_id,
+                                  "configured": _provider_configured(spec)}))
 
 
 @meta.route("/metadata/provider")
@@ -309,6 +344,18 @@ def _classify_empty_provider(provider) -> tuple:
                     "No matches. If this happens consistently, Google Books "
                     "may be rate-limiting your IP — set a Google Books API key "
                     "in Configuration to lift the quota.")
+    if pid == "comicvine":
+        # Same shape as Google: ComicVine works without a key, on one shared
+        # key that every install sends, so a consistently-empty ComicVine is
+        # usually that shared quota rather than a genuine no-match. Resolve
+        # like the provider does so an env/file key suppresses the hint —
+        # fork #1242.
+        if not config.resolved_comicvine_api_key():
+            return ("empty",
+                    "No matches. If this happens consistently, ComicVine may "
+                    "be rate-limiting the shared key every install uses — add "
+                    "your own free ComicVine key in the 🔑 Keys panel to get a "
+                    "separate quota.")
     return ("empty", "No results for this query")
 
 
@@ -383,45 +430,47 @@ def metadata_search():
 
     static_cover = url_for("static", filename="generic_cover.svg")
 
-    import time
-    started_at = {pid: time.monotonic() for pid in runnable}
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-        future_to_provider = {
-            executor.submit(copy_current_request_context(provider.search), query, static_cover, locale): provider
-            for provider in runnable.values()
-        }
-        for future in concurrent.futures.as_completed(future_to_provider):
-            provider = future_to_provider[future]
-            elapsed_ms = int((time.monotonic() - started_at.get(provider.__id__, time.monotonic())) * 1000)
-            try:
-                provider_results = future.result() or []
-            except Exception as exc:
-                status, message = _classify_provider_failure(exc)
-                log.warning(
-                    "Metadata provider %s failed (%s) in %dms: %s",
-                    provider.__class__.__name__, status, elapsed_ms, exc,
-                )
-                provider_status.append({
-                    "id": provider.__id__,
-                    "name": provider.__name__,
-                    "status": status,
-                    "count": 0,
-                    "message": message,
-                    "duration_ms": elapsed_ms,
-                })
-                continue
-            results.extend([asdict(x) for x in provider_results if x])
-            count = len(provider_results)
-            status, message = ("ok", "") if count else _classify_empty_provider(provider)
+    # parallel.fan_out, not concurrent.futures: gevent runs unpatched, so a
+    # stdlib as_completed() wait here blocks the hub and makes the whole app
+    # unreachable until the slowest provider answers. Same root cause as the
+    # cover picker's fork #954, reached through the "Search metadata" button.
+    jobs = [
+        (provider, functools.partial(
+            copy_current_request_context(provider.search), query, static_cover, locale))
+        for provider in runnable.values()
+    ]
+    for provider, result in parallel.fan_out(jobs, max_workers=5):
+        # Stamped in the worker when this provider returned, not read here:
+        # a consumer-side clock collapses a whole completion wave onto one
+        # identical duration (fork #954).
+        elapsed_ms = result.elapsed_ms
+        if result.exception is not None:
+            status, message = _classify_provider_failure(result.exception)
+            log.warning(
+                "Metadata provider %s failed (%s) in %dms: %s",
+                provider.__class__.__name__, status, elapsed_ms, result.exception,
+            )
             provider_status.append({
                 "id": provider.__id__,
                 "name": provider.__name__,
                 "status": status,
-                "count": count,
+                "count": 0,
                 "message": message,
                 "duration_ms": elapsed_ms,
             })
+            continue
+        provider_results = result.value or []
+        results.extend([asdict(x) for x in provider_results if x])
+        count = len(provider_results)
+        status, message = ("ok", "") if count else _classify_empty_provider(provider)
+        provider_status.append({
+            "id": provider.__id__,
+            "name": provider.__name__,
+            "status": status,
+            "count": count,
+            "message": message,
+            "duration_ms": elapsed_ms,
+        })
     # Order provider rows by the configured hierarchy (fork #405) so the modal
     # presents providers in the order the user set — the same order the ingest
     # auto-fetch obeys — with alphabetical fallback for providers not listed.

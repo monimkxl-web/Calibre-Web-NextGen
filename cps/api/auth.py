@@ -13,6 +13,7 @@ from .serializers import serialize_user
 from .. import ub, config, constants, limiter
 from ..cw_login import current_user, login_user
 from ..logout import cleanup_local_logout
+from ..ui_themes import config_theme_code
 from ..helper import (
     check_username, check_email, check_valid_domain, reset_password,
     send_registration_mail, generate_random_password,
@@ -121,6 +122,12 @@ def _server_features():
         "public_registration": bool(getattr(config, "config_public_reg", False)),
         "anon_browse": bool(getattr(config, "config_anonbrowse", False)),
         "kobo_sync": bool(getattr(config, "config_kobo_sync", False)),
+        # Smart shelves only reach a Kobo when the admin has turned the
+        # magic-shelf half of Kobo sync on (cps/kobo.py gates the whole
+        # collection materialisation on it). Surfaced so the SPA can hide a
+        # per-shelf toggle that would otherwise store inert intent (#870).
+        "kobo_sync_magic_shelves": bool(
+            getattr(config, "config_kobo_sync_magic_shelves", False)),
     }
 
 
@@ -170,7 +177,19 @@ def _me_payload(user):
 
 @api_v1.route("/auth/me")
 def auth_me():
-    if not current_user.is_authenticated:
+    # /me is in _PUBLIC_ENDPOINTS (it has to be, or logging in would be
+    # impossible), so it bypasses the blueprint gate and must repeat the
+    # anon-browse half of that decision itself. Flask-Login's anonymous user is
+    # ub.Anonymous -- a fully populated Guest row -- but is_authenticated is
+    # False for it by definition, so an is_authenticated-only check refuses a
+    # guest that every other endpoint serves. The SPA turns that 401 into
+    # `me = null` and renders its login wall over a readable library (#1023).
+    # getattr-with-default, not attribute access: bootstrap paths and auth tests
+    # hand this module a minimal config object with no config_anonbrowse at all
+    # (same reason _me_payload defaults books_per_page/random_books). A bare
+    # access raises there, and the blueprint error handler turns that into a 500
+    # -- so the unconfigured case must fail closed to the 401, not to a fault.
+    if not current_user.is_authenticated and getattr(config, "config_anonbrowse", 0) != 1:
         return jsonify({"error": {"code": "unauthenticated", "message": "Login required"}}), 401
     return jsonify(_me_payload(current_user))
 
@@ -348,8 +367,12 @@ def auth_register():
     content.role = config.config_default_role
     content.locale = config.config_default_locale
     content.sidebar_view = config.config_default_show
+    # Seed the account with the instance default theme (Admin -> Theme), the
+    # same as every other create path. Normalising matters: a legacy
+    # config_theme of 0 means light, but stored raw as User.theme it reads back
+    # as dark (#921).
     try:
-        content.theme = getattr(config, "config_theme", 1)
+        content.theme = config_theme_code(getattr(config, "config_theme", None))
     except Exception:
         pass
     try:

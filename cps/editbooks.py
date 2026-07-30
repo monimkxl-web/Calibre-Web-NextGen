@@ -512,7 +512,12 @@ def _ensure_ingest_dir_writable(ingest_dir=None, allow_create=False, check_write
 #
 @login_required_if_no_ano
 @edit_required
+@metadata_db_write_lock()
 def edit_book_param(param, vals):
+    # The full inline-edit transaction is locked, rather than only commit:
+    # relationship helpers issue queries that can autoflush pending metadata
+    # writes. This also makes a per-book tag edit mutually exclusive with the
+    # global tag-rename route while it snapshots every linked book (#914).
     book = calibre_db.get_book(vals['pk'])
     sort_param = ""
     ret = ""
@@ -1023,7 +1028,7 @@ def do_edit_book(book_id, upload_formats=None):
         modify_date |= edit_all_cc_data(book_id, book, to_save)
 
         # Handle hardcover sync blacklist settings
-        if config.config_kobo_sync and config.config_hardcover_sync:
+        if config.config_kobo_sync and config.hardcover_sync_enabled():
             modify_date |= edit_hardcover_blacklist(book_id, to_save)
 
         if to_save.get("pubdate"):
@@ -1685,26 +1690,7 @@ def render_edit_book(book_id):
         author_names.append(authr.name.replace('|', ','))
 
     # Option for showing convert_book button
-    valid_source_formats = list()
-    allowed_conversion_formats = list()
-    kepub_possible = None
-    if config.config_converterpath:
-        for file in book.data:
-            if file.format.lower() in constants.EXTENSIONS_CONVERT_FROM:
-                valid_source_formats.append(file.format.lower())
-    if config.config_kepubifypath and 'epub' in [file.format.lower() for file in book.data]:
-        kepub_possible = True
-        if not config.config_converterpath:
-            valid_source_formats.append('epub')
-
-    # Determine what formats don't already exist
-    if config.config_converterpath:
-        allowed_conversion_formats = constants.EXTENSIONS_CONVERT_TO[:]
-        for file in book.data:
-            if file.format.lower() in allowed_conversion_formats:
-                allowed_conversion_formats.remove(file.format.lower())
-    if kepub_possible:
-        allowed_conversion_formats.append('kepub')
+    valid_source_formats, allowed_conversion_formats = helper.get_convert_options(book)
     # Check for existing hardcover blacklist settings
     hardcover_blacklist = ub.session.query(ub.HardcoverBookBlacklist).filter(
         ub.HardcoverBookBlacklist.book_id == book.id
@@ -1838,7 +1824,15 @@ def edit_book_publisher(publishers, book):
 
 def edit_cc_data_value(book_id, book, c, to_save, cc_db_value, cc_string):
     changed = False
-    if to_save[cc_string] == 'None':
+    # 'None' is the unset sentinel emitted by the yes/no <select> in
+    # book_edit.html (<option value="None">) — the only control in the app that
+    # sends it. It must not be applied to 'comments', where the value is free
+    # prose and "None" is a legitimate note (#1233). It is kept for
+    # int/float/datetime: no control emits it there (number inputs cannot
+    # submit it, and the datepicker's delete button clears via '', which is
+    # handled by the caller), so it is unparseable input and clearing beats
+    # storing the text "None" in a numeric column or defaulting a date.
+    if c.datatype != 'comments' and to_save[cc_string] == 'None':
         to_save[cc_string] = None
     elif c.datatype == 'bool':
         to_save[cc_string] = 1 if to_save[cc_string] == 'True' else 0
@@ -2389,12 +2383,18 @@ def reload_metadata_from_disk(book_id):
                                path=file_path)), 404
 
     try:
+        # strict=True is the reload contract: apply only what the file
+        # actually carries. Without it, a file with no embedded title (the
+        # norm for PDFs) comes back titled after its own filename and
+        # silently overwrites the curated title — and renames the book's
+        # folder on disk via update_dir_structure below (#877).
         meta = uploader.process(
             file_path,
             chosen_data.name,
             '.' + file_ext,
             rar_executable=config.config_rarfile_location,
-            no_cover=True)
+            no_cover=True,
+            strict=True)
     except Exception as ex:
         log.error_or_exception("reload_metadata: parse failed for %s: %s",
                                file_path, ex)
@@ -2450,12 +2450,14 @@ def reload_metadata_from_disk(book_id):
 
         # Authors — same helper as the edit-book save path
         # (author_sort regeneration, rename handling, orphan
-        # cleanup). 'Unknown' is get_epub_info's missing-creator
-        # sentinel: a file without <dc:creator> must not stomp the
-        # book's real authors.
+        # cleanup). A strict parse reports a file with no creator as an
+        # empty author, so an absent author is simply falsy here. Do not
+        # reintroduce a comparison against the literal 'Unknown': that
+        # sentinel is localised on the upload path, so the guard passed
+        # for every non-English user and stomped their real authors (#877).
         input_authors = None
         author_value = strip_whitespaces(meta.author or '')
-        if author_value and meta.author != 'Unknown':
+        if author_value:
             input_authors, author_change = handle_author_on_edit(
                 book, author_value)
             if author_change:

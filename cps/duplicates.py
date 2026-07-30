@@ -25,6 +25,7 @@ from .services.worker import WorkerThread, STAT_FINISH_SUCCESS, STAT_FAIL, STAT_
 from .admin import admin_required  
 from .usermanagement import login_required_if_no_ano
 from .render_template import render_title_template
+from .duplicate_notice import duplicate_setup_notice_file
 from .cw_login import current_user
 
 import sys
@@ -1052,10 +1053,18 @@ def find_duplicate_books_python(use_title, use_author, use_language, use_series,
 
 
 def get_common_filters(user_id=None, allow_show_archived=False, return_all_languages=False,
-                       allow_show_hidden=False):
+                       allow_show_hidden=False, strict=False):
     """Build common filters using either current_user or a specific user_id.
 
     Falls back to no-op filters if user context is unavailable.
+
+    ``strict`` changes that fallback for the ``user_id`` path: when the user
+    cannot be reloaded or filter construction fails, raise instead of returning
+    a permissive ``true()``. A permissive fallback is fine for a best-effort
+    duplicate scan, but a caller using this as an authorization boundary (e.g.
+    the KOSync export) must fail closed — it should surface an error rather than
+    silently drop every per-user restriction. Existing callers keep the
+    permissive default unchanged.
     """
     try:
         if user_id is None:
@@ -1069,6 +1078,8 @@ def get_common_filters(user_id=None, allow_show_archived=False, return_all_langu
     try:
         user = ub.session.query(ub.User).filter(ub.User.id == int(user_id)).first()
         if not user:
+            if strict:
+                raise ValueError(f"get_common_filters(strict): user {user_id!r} not found")
             return true()
 
         if not allow_show_archived:
@@ -1124,6 +1135,10 @@ def get_common_filters(user_id=None, allow_show_archived=False, return_all_langu
                     pos_content_cc_filter, ~neg_content_cc_filter, archived_filter,
                     hidden_filter)
     except Exception:
+        if strict:
+            # Fail closed for authorization callers: a construction error must
+            # not silently degrade into "no restrictions".
+            raise
         return true()
 
 
@@ -1270,7 +1285,7 @@ def get_duplicate_status():
 def dismiss_duplicate_scan_setup_notice():
     """Remember that the current duplicate-index setup notice was dismissed."""
     try:
-        notice_file = f"/app/cwa_duplicate_index_setup_notice_{getattr(current_user, 'id', 'unknown')}"
+        notice_file = duplicate_setup_notice_file(getattr(current_user, 'id', 'unknown'))
         with open(notice_file, 'w') as f:
             f.write("dismissed\n")
         return jsonify({"success": True})
@@ -1446,8 +1461,16 @@ def invalidate_cache():
 @csrf.exempt
 @login_required_if_no_ano
 @admin_or_edit_required
-def trigger_scan():
-    """Manually trigger a duplicate scan"""
+def trigger_scan(allow_sync_fallback=True):
+    """Manually trigger a duplicate scan.
+
+    `allow_sync_fallback` (#1048) controls what happens when the worker cannot
+    take the task. The classic page keeps the historical behaviour — rebuild the
+    index inline rather than fail the click. Callers on a request path that must
+    not block (the /api/v1 endpoint) pass False and get a 503 instead: CWNG runs
+    gevent WITHOUT monkey.patch_all(), so an inline full-library rebuild stalls
+    the hub and every other request with it.
+    """
     try:
         # NOTE (fork #318): we intentionally do not gate manual scan
         # triggers on the deferred follow-up marker here. That marker can
@@ -1478,6 +1501,15 @@ def trigger_scan():
                 'queued': True
             })
         except Exception as e:
+            if not allow_sync_fallback:
+                log.error("[cwa-duplicates] Failed to queue scan task and sync fallback is "
+                          "disabled for this caller: %s", str(e))
+                return jsonify({
+                    'success': False,
+                    'queued': False,
+                    'error': 'The duplicate scan could not be queued. Please try again.',
+                }), 503
+
             log.error("[cwa-duplicates] Failed to queue scan task, falling back to sync scan: %s", str(e))
             print(f"[cwa-duplicates] Failed to queue task, using fallback: {str(e)}", flush=True)
 

@@ -29,6 +29,36 @@
   color: var(--accent);
 }
 
+/* Saved default library view (#928): a quiet strip above the library heading —
+   it explains the subset without competing with the page title. Wraps rather
+   than overflowing at 375px, where the label + both actions don't fit a row. */
+.defaultFilterNotice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-2);
+  margin-bottom: var(--sp-3);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.defaultFilterShowAll,
+.defaultFilterEdit {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font-size: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  transition: color var(--dur-fast) var(--ease);
+}
+
+.defaultFilterShowAll:hover,
+.defaultFilterEdit:hover {
+  color: var(--text);
+}
+
 .header {
   display: flex;
   align-items: baseline;
@@ -54,6 +84,12 @@
   font-size: var(--fs-xl);
   color: var(--text);
 }
+.renameForm { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; }
+.renameInput { min-width: 0; width: min(22rem, 58vw); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface-1); color: var(--text); font: inherit; }
+.renameInput:focus-visible, .renameButton:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 2px; }
+.renameButton { display: inline-grid; place-items: center; min-width: 40px; min-height: 40px; border-radius: var(--r-md); color: var(--accent); background: var(--surface-1); border: 1px solid var(--border); }
+.renameButton:hover:not(:disabled) { background: var(--accent-soft); }
+.renameError { flex-basis: 100%; color: var(--danger); font-size: var(--fs-sm); }
 
 .count {
   color: var(--text-muted);
@@ -82,6 +118,13 @@
 
 .grid > * {
   animation: fadeRise var(--dur-slow) var(--ease-out) both;
+}
+
+/* The first-load spinner is a grid child (it is what gives the column
+   measurement an element to read), so it has to span every track to stay
+   centred instead of sitting in the first cell. */
+.gridLoading {
+  grid-column: 1 / -1;
 }
 
 .loadMore {

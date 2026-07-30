@@ -5,7 +5,7 @@
 [![Latest release](https://img.shields.io/github/v/release/new-usemame/Calibre-Web-NextGen)](https://github.com/new-usemame/Calibre-Web-NextGen/releases/latest)
 [![Container](https://img.shields.io/badge/ghcr.io-calibre--web--nextgen-blue?logo=docker)](https://github.com/new-usemame/Calibre-Web-NextGen/pkgs/container/calibre-web-nextgen)
 [![Open issues](https://img.shields.io/github/issues/new-usemame/Calibre-Web-NextGen)](https://github.com/new-usemame/Calibre-Web-NextGen/issues)
-[![Support monthly on Ko-fi](https://img.shields.io/badge/Ko--fi-Subscribe%20monthly-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/calibrewebnextgen)
+[![Sponsor](https://img.shields.io/badge/Sponsor-nothing%20paywalled-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/new-usemame)
 
 ---
 
@@ -27,7 +27,7 @@ Library, settings, users, OAuth tokens, and KOReader sync state are preserved. S
 - **Bug?** [File it here.](https://github.com/new-usemame/Calibre-Web-NextGen/issues/new?template=bug_report.md)
 - **Feature idea?** [Open a request.](https://github.com/new-usemame/Calibre-Web-NextGen/issues/new?template=feature_request.md) Anything goes, no checklist required — even half-formed ideas are welcome and help prioritize what to look at next.
 - **New here?** See [Quick start](#quick-start) below.
-- **Want to back the work?** [**Subscribe monthly on Ko-fi**](https://ko-fi.com/calibrewebnextgen) — recurring support funds ongoing development. One-time tips welcome too.
+- **Want to back the work?** [**Sponsor on GitHub**](https://github.com/sponsors/new-usemame) — no rewards, no paywalled features, one-time or monthly. [Here's what it actually pays for.](#supporting-the-project)
 - **Setting up with an AI assistant** (Claude, ChatGPT, etc.)? Point it at [`AI_README.md`](AI_README.md) — a setup guide written for the assistant to follow, verify, and hand back to you working.
 
 ---
@@ -49,6 +49,7 @@ Library, settings, users, OAuth tokens, and KOReader sync state are preserved. S
   - [Network shares (NFS, SMB, ZFS)](#network-shares-nfs-smb-zfs)
   - [Calibre desktop coexistence](#calibre-desktop-coexistence)
   - [Calibre plugins (DeDRM and others)](#calibre-plugins-dedrm-and-others)
+  - [Reverse proxy with a prefix](#reverse-proxy-with-a-prefix)
   - [Reverse proxy / Cloudflare Tunnel](#reverse-proxy--cloudflare-tunnel)
   - [Hardcover metadata provider](#hardcover-metadata-provider)
   - [KOReader sync](#koreader-sync)
@@ -56,13 +57,14 @@ Library, settings, users, OAuth tokens, and KOReader sync state are preserved. S
 - [Troubleshooting](#troubleshooting)
 - [Differences from upstream](#differences-from-upstream)
 - [Contributing](#contributing)
+- [Supporting the project](#supporting-the-project)
 - [Credits](#credits)
 
 ---
 
 ## Why this fork exists
 
-CWA has an open PR queue with community-submitted bug fixes that aren't in the latest published image. This build picks the safe ones, ships them in regular releases, and adds fresh fixes for high-impact bugs that don't have an upstream PR yet. Scope is bug fixes; feature work is out of scope.
+CWA has an open PR queue with community-submitted bug fixes that aren't in the latest published image. This build picks the safe ones, ships them in regular releases, and adds fresh fixes for high-impact bugs that don't have an upstream PR yet. Feature work happens here too, driven by what users ask for in the issue tracker.
 
 The data format and configuration are byte-compatible with upstream, so swapping images is reversible and migrations aren't needed in either direction.
 
@@ -165,6 +167,11 @@ services:
       # Optional: Hardcover API token for the Hardcover metadata
       # provider. Free; sign up at https://hardcover.app/account/api
       # - HARDCOVER_TOKEN=eyJhbGciOiJIUzI1NiI...
+
+      # Optional: your own ComicVine API key. ComicVine works without
+      # one, on a key shared by every install, so it can hit the rate
+      # limit. Free; sign up at https://comicvine.gamespot.com/api/
+      # - COMICVINE_API_KEY=...
 
     volumes:
       # Settings, user database, logs. Empty folder for new installs;
@@ -410,6 +417,47 @@ docker exec -e HOME=/config calibre-web /app/calibre/calibre-customize -a "/conf
 
 The feature is off by default because it runs third-party plugin code inside your container — only install plugins you trust, from their official release pages. Which plugins are appropriate to use is your call.
 
+### Reverse proxy with a prefix
+
+To deploy CWA behind a reverse proxy, configure your reverse proxy to forward
+requests to the CWA service and handle the path prefix (e.g. `/cwa/`). For
+instance, with Nginx:
+
+```
+location /cwa/ {
+    proxy_pass http://calibre-web-automated:8083/;
+
+    proxy_set_header Host              $http_host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+The trailing slash on `proxy_pass` matters: it strips `/cwa/` before the request
+reaches CWA. The headers are written out rather than pulled in with
+`include proxy_params;` because that file ships with Debian and Ubuntu's nginx
+package only — the official `nginx` Docker images don't have it, and nginx
+refuses to start when the include is missing.
+
+You must also configure the application with the external URL prefix by setting
+the following environment variable in your Docker compose file:
+
+```yaml
+environment:
+  - PROXY_SCRIPT_NAME=/cwa
+```
+
+Leave the trailing slash off `PROXY_SCRIPT_NAME` — CWA joins it to each path
+directly, so `/cwa/` would generate doubled-slash URLs.
+
+This ensures that CWA correctly generates URLs when it is served from the
+prefix path instead of the web server root.
+
+For TLS, upload limits, and the larger proxy buffers Kobo sync needs, see
+[`examples/nginx-reverse-proxy.conf`](examples/nginx-reverse-proxy.conf) — the
+settings there apply to a prefixed deployment too.
+
 ### Reverse proxy / Cloudflare Tunnel
 
 Behind multiple proxies (e.g. Cloudflare Tunnel then nginx then CWA), set the proxy count:
@@ -436,7 +484,7 @@ Without this, CWA may see different client IPs across requests and trigger Sessi
 
 Hardcover then appears in the Fetch Metadata modal.
 
-If you set the token through the `HARDCOVER_TOKEN` environment variable, the **Hardcover API Key** field in the admin UI stays empty — that field only shows a key entered through the UI, and an environment-supplied token is not echoed back into the page. When an environment token is active, the admin page shows a note under the field saying so; a key typed into the field overrides the environment value.
+If you set the token through the `HARDCOVER_TOKEN` environment variable, the **Hardcover API Key** field in the admin UI stays empty — that field only shows a key entered through the UI, and an environment-supplied token is not echoed back into the page. The admin page identifies whether `HARDCOVER_TOKEN` or `HARDCOVER_TOKEN_FILE` is active without displaying its value; a key typed into the field overrides either environment source.
 
 To keep the token out of your compose file entirely, point `HARDCOVER_TOKEN_FILE` at a file containing just the token (docker-secrets style):
 
@@ -446,6 +494,14 @@ To keep the token out of your compose file entirely, point `HARDCOVER_TOKEN_FILE
 
 Precedence: UI-configured key → `HARDCOVER_TOKEN` → `HARDCOVER_TOKEN_FILE`.
 
+Enable the server-wide integration once under Admin → Edit Basic Configuration → **Enable Hardcover Sync**. This single switch controls both scheduled Hardcover ID fetching and Kobo/KOReader reading-progress sync. A declarative deployment can override it instead:
+
+```yaml
+   - HARDCOVER_SYNC_ENABLED=true
+```
+
+Accepted true values are `true`, `1`, `yes`, and `on`; false values are `false`, `0`, `no`, and `off` (case-insensitive). When the variable is set, the UI shows the effective state but leaves changes to the deployment configuration.
+
 ### KOReader sync
 
 CWA has built-in KOReader progress sync; no separate kosync server is needed.
@@ -453,6 +509,10 @@ CWA has built-in KOReader progress sync; no separate kosync server is needed.
 1. In KOReader, install the CWA plugin: visit `http://your-cwa:8083/kosync` for download and install instructions.
 2. Point the plugin at `http://your-cwa:8083` and log in with your CWA username and password.
 3. Read on any device. Progress syncs back to CWA, and from there to Kobo if Kobo sync is enabled.
+
+**Keeping the plugin updated.** KOReader's [Updates Manager](https://github.com/advokatb/updatesmanager.koplugin) and [appstore.koplugin](https://github.com/kaz-utashiro/appstore.koplugin) can both update the plugin in place. Point either at the plugin's own repository, [`new-usemame/cwasync.koplugin`](https://github.com/new-usemame/cwasync.koplugin/releases) — not at this one. The plugin publishes a release only when the plugin itself changes, and its version is the server version it last changed in, so it can legitimately sit behind your server version; that alone doesn't mean anything is wrong. With the plugin repository configured, a check that reports no new release means the plugin stream has nothing newer.
+
+If your update manager is still pointed at this repository, switch it. That setup keeps working — a release that changes the plugin attaches the plugin download — but the plugin only appears on those releases, which is easy to misread as "no update available". The download on `/kosync` always serves the plugin bundled with your running server if you would rather update by hand.
 
 **Matching filenames across devices (OPDS downloads).** If you download books to KOReader over OPDS and sync progress by filename across several e-readers, turn on **Use server filenames** in KOReader's OPDS catalog settings (the checkbox when you add or edit the catalog). By default KOReader names a downloaded file `Author - Title.epub` from the catalog entry, which differs from the on-disk library name `Title - Author.epub` and forces a manual rename. CWA already sends the library name in the download's `Content-Disposition` header; with **Use server filenames** on, KOReader uses that name, so the file matches your library and your other devices without renaming.
 
@@ -548,7 +608,7 @@ The defaults are `admin` / `admin123` (lowercase). If you've already changed the
 
 Check the [issue tracker](https://github.com/new-usemame/Calibre-Web-NextGen/issues) or [open a new issue](https://github.com/new-usemame/Calibre-Web-NextGen/issues/new). Useful information:
 
-- The version: `docker exec calibre-web cat /app/CWA_STABLE_RELEASE`
+- The version: `docker exec calibre-web cat /app/CWA_RELEASE`
 - Recent logs: `docker logs calibre-web 2>&1 | tail -50`
 - What you did and what you expected to happen
 
@@ -583,34 +643,34 @@ The interface ships with the locales below. Completion is auto-refreshed on ever
 | Language | Completion | Strings | Fuzzy |
 |---|---|---:|---:|
 | English (source) | 100% | source | — |
-| Russian (`ru`) | `████████████████████` 99% | 2464/2496 | 52 |
-| Hungarian (`hu`) | `█████████████████░░░` 83% | 2069/2496 | 530 |
-| German (`de`) | `████████████████░░░░` 80% | 2001/2496 | 526 |
-| French (`fr`) | `████████████████░░░░` 80% | 1992/2496 | 494 |
-| Japanese (`ja`) | `████████████████░░░░` 79% | 1977/2496 | 657 |
-| Spanish (`es`) | `████████████████░░░░` 79% | 1976/2496 | 600 |
-| Slovenian (`sl`) | `████████████████░░░░` 78% | 1946/2496 | 731 |
-| Chinese (Simplified, China) (`zh_Hans_CN`) | `███████████████░░░░░` 77% | 1932/2496 | 757 |
-| Dutch (`nl`) | `█████████████░░░░░░░` 67% | 1663/2496 | 683 |
-| Italian (`it`) | `█████████████░░░░░░░` 65% | 1616/2496 | 660 |
-| Polish (`pl`) | `█████████████░░░░░░░` 65% | 1616/2496 | 665 |
-| Portuguese (Brazil) (`pt_BR`) | `█████████████░░░░░░░` 65% | 1616/2496 | 792 |
-| Korean (`ko`) | `█████████████░░░░░░░` 64% | 1609/2496 | 659 |
-| Arabic (`ar`) | `████████████░░░░░░░░` 59% | 1465/2496 | 674 |
-| Portuguese (`pt`) | `████████████░░░░░░░░` 58% | 1454/2496 | 753 |
-| Slovak (`sk`) | `████████████░░░░░░░░` 58% | 1455/2496 | 705 |
-| Indonesian (`id`) | `████████████░░░░░░░░` 58% | 1434/2496 | 755 |
-| Galician (`gl`) | `███████████░░░░░░░░░` 57% | 1432/2496 | 754 |
-| Chinese (Traditional, Taiwan) (`zh_Hant_TW`) | `███████████░░░░░░░░░` 55% | 1382/2496 | 764 |
-| Swedish (`sv`) | `███████████░░░░░░░░░` 54% | 1357/2496 | 772 |
-| Greek (`el`) | `██████████░░░░░░░░░░` 51% | 1283/2496 | 776 |
-| Czech (`cs`) | `██████████░░░░░░░░░░` 50% | 1261/2496 | 783 |
-| Norwegian (`no`) | `██████████░░░░░░░░░░` 50% | 1250/2496 | 819 |
-| Ukrainian (`uk`) | `█████████░░░░░░░░░░░` 47% | 1176/2496 | 733 |
-| Vietnamese (`vi`) | `█████████░░░░░░░░░░░` 46% | 1149/2496 | 727 |
-| Finnish (`fi`) | `█████████░░░░░░░░░░░` 45% | 1112/2496 | 757 |
-| Turkish (`tr`) | `████████░░░░░░░░░░░░` 41% | 1029/2496 | 739 |
-| Khmer (`km`) | `███████░░░░░░░░░░░░░` 35% | 871/2496 | 664 |
+| Polish (`pl`) | `████████████████████` 100% | 2609/2609 | 0 |
+| Russian (`ru`) | `████████████████████` 100% | 2606/2609 | 0 |
+| French (`fr`) | `█████████████████░░░` 84% | 2187/2609 | 129 |
+| Dutch (`nl`) | `█████████████░░░░░░░` 66% | 1723/2609 | 292 |
+| Hungarian (`hu`) | `█████████████░░░░░░░` 63% | 1646/2609 | 123 |
+| German (`de`) | `████████████░░░░░░░░` 61% | 1584/2609 | 126 |
+| Portuguese (Brazil) (`pt_BR`) | `███████████░░░░░░░░░` 54% | 1409/2609 | 312 |
+| Spanish (`es`) | `███████████░░░░░░░░░` 53% | 1378/2609 | 196 |
+| Japanese (`ja`) | `██████████░░░░░░░░░░` 51% | 1320/2609 | 249 |
+| Slovenian (`sl`) | `█████████░░░░░░░░░░░` 46% | 1214/2609 | 320 |
+| Chinese (Simplified, China) (`zh_Hans_CN`) | `█████████░░░░░░░░░░░` 45% | 1175/2609 | 350 |
+| Italian (`it`) | `███████░░░░░░░░░░░░░` 37% | 958/2609 | 269 |
+| Korean (`ko`) | `███████░░░░░░░░░░░░░` 36% | 949/2609 | 269 |
+| Arabic (`ar`) | `██████░░░░░░░░░░░░░░` 30% | 791/2609 | 286 |
+| Slovak (`sk`) | `██████░░░░░░░░░░░░░░` 29% | 750/2609 | 315 |
+| Portuguese (`pt`) | `█████░░░░░░░░░░░░░░░` 27% | 702/2609 | 362 |
+| Galician (`gl`) | `█████░░░░░░░░░░░░░░░` 26% | 678/2609 | 363 |
+| Indonesian (`id`) | `█████░░░░░░░░░░░░░░░` 26% | 679/2609 | 364 |
+| Chinese (Traditional, Taiwan) (`zh_Hant_TW`) | `█████░░░░░░░░░░░░░░░` 24% | 619/2609 | 381 |
+| Swedish (`sv`) | `████░░░░░░░░░░░░░░░░` 22% | 585/2609 | 391 |
+| Greek (`el`) | `████░░░░░░░░░░░░░░░░` 19% | 507/2609 | 400 |
+| Czech (`cs`) | `████░░░░░░░░░░░░░░░░` 18% | 478/2609 | 409 |
+| Ukrainian (`uk`) | `███░░░░░░░░░░░░░░░░░` 17% | 443/2609 | 373 |
+| Norwegian (`no`) | `███░░░░░░░░░░░░░░░░░` 16% | 431/2609 | 438 |
+| Vietnamese (`vi`) | `███░░░░░░░░░░░░░░░░░` 16% | 422/2609 | 360 |
+| Finnish (`fi`) | `███░░░░░░░░░░░░░░░░░` 14% | 355/2609 | 389 |
+| Turkish (`tr`) | `██░░░░░░░░░░░░░░░░░░` 11% | 290/2609 | 386 |
+| Khmer (`km`) | `██░░░░░░░░░░░░░░░░░░` 8% | 207/2609 | 345 |
 <!-- TRANSLATION_STATUS_END -->
 
 ---
@@ -626,6 +686,30 @@ Governance: [`GOVERNANCE.md`](GOVERNANCE.md). Contributing details: [`CONTRIBUTI
 
 ---
 
+## Supporting the project
+
+<!-- funding-stats:start (regenerate with scripts/funding-stats.sh — do not hand-edit) -->
+Since May 2026: **188 releases, 673 merged pull requests, 262 issues closed, and 155 contributors credited by name.**
+<!-- funding-stats:end -->
+
+This build exists because the project it's based on stopped cutting releases in February with a
+queue of community pull requests still sitting in it — real bug fixes, written by real people,
+that weren't going to reach anybody. Shipping them turned out to be a full-time habit.
+
+**Nothing here is paywalled and nothing ever will be.** No sponsor-only features, no private
+Discord, no early access, no "pro" tier. Every line is GPL-3.0 and free whether you contribute
+or not. Sponsorship supports one thing: keeping this going.
+
+If the project has been useful to you, a few dollars is a fair trade and genuinely appreciated.
+If it hasn't, that's completely fine — it stays free either way.
+
+- **[GitHub Sponsors](https://github.com/sponsors/new-usemame)** — one-time or monthly. GitHub takes 0%, so all of it arrives.
+- **[Ko-fi](https://ko-fi.com/calibrewebnextgen)** — the same thing, if you already have an account there.
+
+The most useful thing you can do costs nothing: [file a bug](https://github.com/new-usemame/Calibre-Web-NextGen/issues/new?template=bug_report.md) when something breaks. That helps more than a few dollars does.
+
+---
+
 ## Credits
 
 Built on:
@@ -636,7 +720,7 @@ Built on:
 
 Every backported patch is credited to its original author by GitHub handle in the commit message and in [`CHANGES-vs-upstream.md`](CHANGES-vs-upstream.md).
 
-If this build is useful to you, you can support its development on [Ko-fi](https://ko-fi.com/calibrewebnextgen). To support the upstream project it builds on, [@crocodilestick has a Ko-fi](https://ko-fi.com/crocodilestick) too.
+If this build is useful to you, see [Supporting the project](#supporting-the-project). To support the upstream project it builds on, [@crocodilestick has a Ko-fi](https://ko-fi.com/crocodilestick) too.
 
 ---
 

@@ -90,11 +90,17 @@ def serialize_user(user):
             "edit_shelfs": user.role_edit_shelfs(),
             "viewer": user.role_viewer(),
             "passwd": user.role_passwd(),
+            "anonymous": user.role_anonymous(),
         },
         # Fork #585: which sidebar entries the admin/user has enabled.
         "sidebar": serialize_sidebar_visibility(user),
         # Fork #585 v2: the user's saved sidebar order ([] = SPA default order).
         "sidebar_order": serialize_sidebar_order(user),
+        # Fork #866: marking a shelf "Kobo sync on" is inert until this account
+        # setting is on. The shelf page warns about that, so /me carries the
+        # flag — otherwise every shelf view would have to fetch the whole
+        # account payload (app passwords, locale + language lists) for one bool.
+        "kobo_only_shelves_sync": bool(getattr(user, "kobo_only_shelves_sync", False)),
     }
 
 
@@ -117,7 +123,7 @@ def _iso_datetime(value):
     return value.isoformat() if isinstance(value, (datetime, date)) else None
 
 
-def serialize_book_list_item(book, read=False, archived=False):
+def serialize_book_list_item(book, read=False, archived=False, hidden=False):
     series = book.series[0].name if getattr(book, "series", None) else None
     return {
         "id": book.id,
@@ -139,6 +145,7 @@ def serialize_book_list_item(book, read=False, archived=False):
         "last_modified": _iso_datetime(getattr(book, "last_modified", None)),
         "read": bool(read),
         "archived": bool(archived),
+        "hidden": bool(hidden),
     }
 
 

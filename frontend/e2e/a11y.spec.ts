@@ -79,6 +79,16 @@ test('edit book: no critical/serious a11y violations', async ({ page }) => {
   await axeScan(page, 'edit-book');
 });
 
+test('smart shelf builder: no critical/serious a11y violations', async ({ page }) => {
+  await page.goto('/app/magic');
+  // The signed-in test user may use any supported locale. Identify the route by
+  // structure rather than an English accessible name, and pin its one-landmark
+  // invariant so a nested page-level <main> cannot return.
+  await expect(page.locator('main#main h1')).toBeVisible();
+  await expect(page.locator('main')).toHaveCount(1);
+  await axeScan(page, 'smart-shelf-builder');
+});
+
 for (const [label, path] of [
   ['account', '/app/account'],
   ['advanced-search', '/app/search'],
@@ -121,7 +131,12 @@ test('reader: TOC traps focus + Escape, named progressbar, no critical/serious',
 test.describe('login (unauthenticated)', () => {
   test.use({ storageState: { cookies: [], origins: [] } });
   test('login: no critical/serious a11y violations', async ({ page }) => {
-    await page.goto('/app');
+    // /app/login, not /app: the shell only renders a login form when the
+    // instance requires auth to browse. With anonymous browsing enabled it
+    // serves the guest library instead, so the username field never appears
+    // and this scan dies on a 45s timeout without auditing anything — the
+    // same trap that took out global.setup.ts until it was fixed.
+    await page.goto('/app/login');
     await page.locator('input[autocomplete="username"]').waitFor({ state: 'visible' });
     await axeScan(page, 'login');
   });
@@ -157,6 +172,28 @@ test('book cards are a single tab stop (no nested tabindex)', async ({ page }) =
   await expect(page.locator('article[tabindex]')).toHaveCount(0);
 });
 
+test('clickable announcement is a link with a sibling dismiss button', async ({ page }) => {
+  await page.goto('/app');
+  await page.evaluate(() => {
+    localStorage.setItem('cwng_banner_dismissed:help-announcement-v1', '1');
+    localStorage.removeItem('cwng_banner_dismissed:kofi-support-v1');
+    localStorage.removeItem('cwng_kofi_banner_dismissed_v1');
+  });
+  await page.reload();
+
+  const banner = page.locator('[data-announcement-id="kofi-support-v1"]');
+  const link = banner.getByRole('link', { name: /Support us on Ko-fi!.*Open Ko-fi/ });
+  const dismissButton = banner.getByRole('button', { name: 'Dismiss Ko-fi support message' });
+  await expect(link).toBeVisible();
+  await expect(link.locator(
+    'a, button, input, select, textarea, [role="button"], [role="link"], [tabindex]:not([tabindex="-1"])',
+  )).toHaveCount(0);
+  await link.focus();
+  await page.keyboard.press('Tab');
+  await expect(dismissButton).toBeFocused();
+  await axeScan(page, 'announcement-kofi');
+});
+
 test('mobile: closed drawer is inert; open traps focus and Escape closes', async ({ page }) => {
   test.skip(!isMobile(), 'mobile-only');
   await page.goto('/app');
@@ -167,7 +204,7 @@ test('mobile: closed drawer is inert; open traps focus and Escape closes', async
   await expect(nav).toHaveAttribute('inert', '');
 
   // Open it via the hamburger.
-  await page.getByRole('button', { name: /navigation|menu/i }).first().click();
+  await page.getByRole('banner').getByRole('button').first().click();
   await expect(nav).not.toHaveAttribute('inert', '');
   // Focus should have moved into the drawer.
   const focusInDrawer = await page.evaluate(() =>
