@@ -223,10 +223,9 @@ msgstr "Einstellungsdatenbank ist nicht schreibbar"
 msgid ""
 "The title-sort rule was saved, but reordering the existing library failed — "
 "books may keep their previous order until you retry or edit them."
-msgstr ""
-"Die Regel für die Titelsortierung wurde gespeichert, aber das Neusortieren "
-"der bestehenden Bibliothek ist fehlgeschlagen – Bücher behalten "
-"möglicherweise ihre vorherige Reihenfolge bei, bis Sie es erneut versuchen "
+msgstr "" 
+"Die Regel für die Titelsortierung wurde gespeichert, aber das Neusortieren der bestehenden Bibliothek ist" 
+"fehlgeschlagen – Bücher behalten möglicherweise ihre vorherige Reihenfolge bei, bis Sie es erneut versuchen" 
 "oder sie bearbeiten."
 
 #: cps/admin.py
@@ -351,9 +350,8 @@ msgstr "Buch {} wurde nicht gefunden."
 msgid ""
 "Cleared sync state for book {0} (user {1}); the device will re-receive the "
 "book on next sync"
-msgstr ""
-"Synchronisationsstatus für Buch {0} (Benutzer {1}) zurückgesetzt; Das Gerät "
-"wird das Buch bei der nächsten Synchronisation erneut einlesen"
+msgstr "Synchronisationsstatus für buch {0} (user {1}) wurde gelöscht, das Buch"
+"wird bei der nächsten Synchronisation wieder auf dem Gerät angezeigt."
 
 #: cps/admin.py
 #, python-brace-format
@@ -462,8 +460,8 @@ msgid ""
 "LDAP CACertificate, Certificate or Key Location is not Valid, Please Enter "
 "Correct Path"
 msgstr ""
-"Der angegebene Speicherort für LDAP-CA-Zertifikat, -Zertifikat oder -"
-"Schlüsseldatei ist falsch,Bitte den korrekten Pfad eingeben."
+"Der angegebene Speicherort für LDAP-CA-Zertifikat, -Zertifikat oder -Schlüsseldatei ist falsch,"
+"Bitte den korrekten Pfad eingeben."
 
 #: cps/admin.py cps/templates/admin.html
 msgid "Add New User"
@@ -516,7 +514,7 @@ msgstr ""
 
 #: cps/admin.py
 msgid "Please enter a subject for the announcement email."
-msgstr "Bitte geben Sie einen Betreff für die Ankündigungs-Email ein."
+msgstr "Bitte einen Betreff für die Ankündigungs-Mail eingeben."
 
 #: cps/admin.py
 msgid "Please enter a message body for the announcement email."
@@ -529,7 +527,7 @@ msgstr ""
 
 #: cps/admin.py
 msgid "Please select at least one recipient."
-msgstr "Bitte zuerst einen Empfänger auswählen."
+msgstr "Bitte zuerst einen Empfänger auswählen"
 
 #: cps/admin.py
 msgid "No valid recipients — nothing was sent."
@@ -627,8 +625,7 @@ msgstr "Stoppe den Server"
 
 #: cps/admin.py
 msgid "Update finished, please press okay and reload page"
-msgstr ""
-"Aktualisierung abgeschlossen, bitte okay drücken und die Seite neu laden"
+msgstr "Aktualisierung abgeschlossen, bitte okay drücken und die Seite neu laden"
 
 #: cps/admin.py
 msgid "Update failed:"
@@ -652,8 +649,7 @@ msgstr "Allgemeiner Fehler"
 
 #: cps/admin.py
 msgid "Update file could not be saved in temp dir"
-msgstr ""
-"Aktualisierungsdatei konnte nicht in temporärem Ordner gespeichert werden"
+msgstr "Aktualisierungsdatei konnte nicht in temporärem Ordner gespeichert werden"
 
 #: cps/admin.py
 msgid "Files could not be replaced during update"
@@ -943,17 +939,13 @@ msgid "No file uploaded."
 msgstr "Keine Datei hochgeladen."
 
 #: cps/annotations.py
-msgid "Uploaded file is not a SQLite database."
-msgstr "Hochgeladene Datei ist keine SQLite-Datenbank."
-
-#: cps/annotations.py
-msgid "Uploaded database has no readable Kobo Bookmark table."
-msgstr ""
-
-#: cps/annotations.py
 #, python-format
 msgid "File exceeds %(max)d MB."
 msgstr "Datei übersteigt %(max)d MB."
+
+#: cps/annotations.py:126
+msgid "Uploaded file is not a SQLite database."
+msgstr "Hochgeladene Datei ist keine SQLite-Datenbank."
 
 #: cps/annotations.py cps/templates/annotations_view.html
 #, python-format
@@ -1082,7 +1074,7 @@ msgstr "Zurück zur Bearbeitung der Metadaten"
 
 #: cps/cover_picker.py cps/spa_strings.py cps/templates/book_edit.html
 msgid "Back to book"
-msgstr "Zurück zum Buch"
+msgstr "zurück zum Buch"
 
 #: cps/cover_picker.py
 #, python-format
@@ -1112,7 +1104,7 @@ msgstr "Sperrstatus konnte nicht gespeichert werden."
 
 #: cps/cover_picker.py
 msgid "Only http(s) URLs can be previewed."
-msgstr "Vorschau nur für http(s) URLs."
+msgstr "Vorschau nur für http(s) URLs. "
 
 #: cps/cover_picker.py
 msgid "Could not render the e-reader preview."
@@ -1120,7 +1112,7 @@ msgstr "Die E-Reader Vorschau konnte nicht erzeugt werden."
 
 #: cps/cover_picker.py
 msgid "Could not load a source image to preview."
-msgstr "Konnte kein Quellbild für die Vorschau laden."
+msgstr "Quellbild für die Vorschau konnte nicht geladen werden."
 
 #: cps/cover_picker.py cps/spa_strings.py
 msgid "Cover save failed."
@@ -1146,7 +1138,7 @@ msgstr ""
 
 #: cps/cwa_functions.py
 msgid "Calibre-Web NextGen User Settings"
-msgstr "Calibre-Web NextGen Benutzer-Einstellungen"
+msgstr "Calibre-Web NextGen Benutzereinstellungen"
 
 #: cps/cwa_functions.py
 msgid "Timestamp"
@@ -1231,8 +1223,7 @@ msgstr "Calibre-Web NextGen - alle EPUB-Fixer Aktionen anzeigen"
 
 #: cps/cwa_functions.py
 msgid "Calibre-Web NextGen - Full EPUB Fixer History (w/ Paths & Fixes)"
-msgstr ""
-"Calibre-Web NextGen - alle EPUB-Fixer Aktionen anzeigen (w/ Paths & Fixes)"
+msgstr "Calibre-Web NextGen - alle EPUB-Fixer Aktionen anzeigen (w/ Paths & Fixes)"
 
 #: cps/cwa_functions.py
 msgid "✅ All Monitoring Services are running as intended! 👍"
@@ -1455,8 +1446,7 @@ msgstr "Benutzer hat keine Berechtigung Cover hochzuladen"
 
 #: cps/editbooks.py
 msgid "Cover is locked. Unlock it on the cover-picker page first."
-msgstr ""
-"Cover ist gesperrt. Bitte erst auf der Buchumschlag ändern Seite entsperren."
+msgstr "Cover ist gesperrt. Bitte erst auf der Buchumschlag ändern Seite entsperren."
 
 #: cps/editbooks.py
 msgid "Identifiers are not Case Sensitive, Overwriting Old Identifier"
@@ -1561,6 +1551,7 @@ msgstr "Buch-Datei wurde nicht auf dem Datenträger gefunden: %(path)s"
 #: cps/editbooks.py
 #, python-format
 msgid "Could not parse metadata from %(format)s file: %(err)s"
+msgstr "Metadaten aus der %(format)s-Datei konnten nicht eingelesen werden: %(err)s"
 msgstr ""
 "Metadaten aus der %(format)s-Datei konnten nicht eingelesen werden: %(err)s"
 
@@ -1810,7 +1801,8 @@ msgstr "Fehler beim Ausführen von UnRar"
 msgid ""
 "Unsupported architecture detected: %(arch)s. Calibre-Web NextGen is "
 "optimized for x86_64 and aarch64."
-msgstr ""
+msgstr "Nicht unterstützte Architektur: %(arch)s. Calibre-Web NextGen ist"
+"für x86_64 und ARM64 optimiert."
 
 #: cps/helper.py
 msgid "Could not find the specified directory"
@@ -2525,8 +2517,8 @@ msgstr ""
 msgid "Invalid order mode: %(mode)s"
 msgstr "Ungültiger Sortiermodus: %(mode)s"
 
-#: cps/shelf.py
-msgid "Invalid payload: 'order' must be a list"
+#: cps/shelf.py:1020
+msgid "Ungültige Daten: 'order' muss eine Liste sein."
 msgstr ""
 
 #: cps/shelf.py
@@ -2573,20 +2565,9 @@ msgstr "Geändert (älteste → letzte)"
 msgid "Manual (drag below)"
 msgstr "Manuell (unten ziehen)"
 
-#: cps/spa_strings.py
-#, python-brace-format
-msgid "{succeeded} added to the shelf; {failed} failed."
-msgstr ""
-
-#: cps/spa_strings.py
-#, python-brace-format
-msgid "{succeeded} book(s) deleted; {failed} failed."
-msgstr ""
-
-#: cps/spa_strings.py
-#, python-brace-format
-msgid "{succeeded} updated; {failed} failed."
-msgstr ""
+#: cps/spa_strings.py:35 cps/templates/detail.html:634
+msgid "Read now"
+msgstr "Jetzt lesen"
 
 #: cps/spa_strings.py
 #, python-brace-format
@@ -2641,7 +2622,7 @@ msgstr "SSL"
 
 #: cps/spa_strings.py
 msgid "Series order"
-msgstr "Buchreihenfolge"
+msgstr "Serie - Nr."
 
 #: cps/spa_strings.py
 msgid "Series order (reverse)"
@@ -2770,7 +2751,7 @@ msgstr ""
 #: cps/spa_strings.py
 #, python-brace-format
 msgid "Apply to {n} books"
-msgstr "Zu {n} Büchern hinzufügen"
+msgstr "Zu {n} Büchern hinzufügen."
 
 #: cps/spa_strings.py
 msgid "Match condition"
@@ -2786,6 +2767,7 @@ msgstr "Regeloperator"
 
 #: cps/spa_strings.py
 msgid "Could not load smart-shelf rules."
+msgstr "Konnte Smart-Shelf Regeln nicht laden"
 msgstr "Konnte Smart-Shelf Regeln nicht laden."
 
 #: cps/spa_strings.py
@@ -2794,7 +2776,7 @@ msgstr "Hat Cover"
 
 #: cps/spa_strings.py
 msgid "Series Index"
-msgstr "Buch Nummer"
+msgstr "Serien Nr. "
 
 #: cps/spa_strings.py cps/templates/search_form.html
 msgid "Read Status"
@@ -2854,7 +2836,7 @@ msgstr "ist nicht leer"
 
 #: cps/spa_strings.py
 msgid "Appearance"
-msgstr ""
+msgstr "Erscheinungsbild"
 
 #: cps/spa_strings.py cps/templates/read.html cps/templates/readcbr.html
 #: cps/templates/user_edit.html
@@ -2883,7 +2865,7 @@ msgstr "Hoher Kontrast"
 
 #: cps/spa_strings.py
 msgid "Midnight (AMOLED)"
-msgstr ""
+msgstr "Mitternacht (AMOLED)"
 
 #: cps/spa_strings.py
 msgid "Match your device’s light or dark setting"
@@ -2997,6 +2979,7 @@ msgstr "Kopieren"
 
 #: cps/spa_strings.py
 msgid "Could not change password."
+msgstr "Konnte Passwort nicht ändern"
 msgstr "Konnte Passwort nicht ändern."
 
 #: cps/spa_strings.py
@@ -3042,7 +3025,7 @@ msgstr "Intelligentes Regal erstellen"
 
 #: cps/spa_strings.py
 msgid "Create your account"
-msgstr "Erstellen Sie Ihren Account"
+msgstr "Account erstellen"
 
 #: cps/spa_strings.py
 msgid "Dark theme"
@@ -3240,7 +3223,7 @@ msgstr "Keine Bücher gefunden."
 #: cps/spa_strings.py
 #, python-brace-format
 msgid "No results for \"{q}\"."
-msgstr "Keine Ergebnisse für \"{q}\"."
+msgstr "Keine Ergebnisse für \"{q}\". "
 
 #: cps/spa_strings.py
 msgid "No suggestions"
@@ -3249,7 +3232,7 @@ msgstr "Keine Vorschläge"
 #: cps/spa_strings.py
 #, python-brace-format
 msgid "No {filter} books here."
-msgstr "Keine {filter} Bücher hier."
+msgstr "Keine {filter} Bücher vorhanden"
 
 #: cps/spa_strings.py
 msgid "Password changed."
@@ -3366,7 +3349,7 @@ msgstr "Lade Anbieter…"
 
 #: cps/spa_strings.py
 msgid "Could not load providers."
-msgstr "Konnte Anbieter nicht laden."
+msgstr "Anbieter konnten nicht geladen werden."
 
 #: cps/spa_strings.py
 msgid "Could not update provider."
@@ -3387,7 +3370,7 @@ msgstr "Aus"
 
 #: cps/spa_strings.py cps/templates/shelf.html
 msgid "Search results"
-msgstr "Suchtreffer"
+msgstr "Suchergebnisse"
 
 #: cps/spa_strings.py
 msgid "Search the library"
@@ -3457,7 +3440,7 @@ msgstr "Upload"
 
 #: cps/spa_strings.py
 msgid "Choose books to upload"
-msgstr "Bücher zum Hochladen auswählen"
+msgstr "Bücher zum Hochladen auswählen."
 
 #: cps/spa_strings.py
 msgid "Upload failed."
@@ -3521,7 +3504,7 @@ msgstr "{pct}% gelesen"
 
 #: cps/spa_strings.py
 msgid "What's new"
-msgstr "Neuigkeiten"
+msgstr "Was ist neu"
 
 #: cps/spa_strings.py
 msgid "Help — new updates available"
@@ -3630,7 +3613,7 @@ msgstr "Sprachen durchsuchen"
 
 #: cps/spa_strings.py
 msgid "Open Table view"
-msgstr ""
+msgstr "Tabellenansicht öffnen"
 
 #: cps/spa_strings.py
 msgid "Open Admin"
@@ -3728,7 +3711,7 @@ msgstr ""
 
 #: cps/spa_strings.py
 msgid "Editing cancelled."
-msgstr "Bearbeiten abgebrochen."
+msgstr "Bearbeitung abgebrochen"
 
 #: cps/spa_strings.py
 msgid ""
@@ -3779,40 +3762,16 @@ msgstr "{label} wiederhergestellt"
 
 #: cps/spa_strings.py
 msgid "Could not save sidebar. Please try again."
-msgstr "Seitenleiste speichern fehlgeschlgen. Bitte noch einmal probieren."
+msgstr ""
+"Speichern der Seitenleiste fehlgeschlagen. Bitte versuchen Sie es erneut."
 
 #: cps/spa_strings.py
 msgid "Refresh library"
 msgstr "Bibliothek aktualisieren"
 
-#: cps/spa_strings.py
-msgid "<"
-msgstr "<"
-
-#: cps/spa_strings.py
-msgid "="
-msgstr "="
-
-#: cps/spa_strings.py
-msgid ">"
-msgstr ">"
-
-#: cps/spa_strings.py
-msgid ""
-"A one-time full duplicate scan is needed. Run it from CWA settings, then "
-"return here."
-msgstr ""
-"Ein einmaliger Duplikat-Scan wird benötigt. Von CWA-Einstellungen ausführen, "
-"dann hierher zurückkehren."
-
-#: cps/spa_strings.py
-msgid "Date Added"
-msgstr "Hinzugefügt am"
-
-#: cps/spa_strings.py
-#, python-brace-format
-msgid "Delete “{name}”? It is removed from {count} book, which is kept."
-msgstr ""
+#: cps/spa_strings.py:395
+msgid "(replace cover)"
+msgstr "(Umschlag ersetzen)"
 
 #: cps/spa_strings.py
 #, python-brace-format
@@ -3997,9 +3956,10 @@ msgstr ""
 
 #: cps/spa_strings.py
 msgid ""
-"A one-time full duplicate scan is needed. Use “Scan for duplicates” above to "
-"run it."
-msgstr ""
+"A one-time full duplicate scan is needed. Run it from CWA settings, then "
+"return here."
+msgstr "Ein einmaliger Duplikat-Scan wird benötigt. Von CWA-Einstellungen ausführen, dann"
+"hierher zurückkehren."
 
 #: cps/spa_strings.py cps/templates/cover_picker.html
 msgid "API keys"
@@ -4041,10 +4001,6 @@ msgstr "Erweitert"
 #: cps/spa_strings.py
 msgid "Advanced search"
 msgstr "Erweiterte Suche"
-
-#: cps/spa_strings.py
-msgid "All books"
-msgstr ""
 
 #: cps/spa_strings.py
 msgid "All shelves"
@@ -4181,7 +4137,30 @@ msgstr "Buch Standard"
 
 #: cps/spa_strings.py
 msgid "Book density"
-msgstr ""
+msgstr "Buchtitel"
+
+#: cps/spa_strings.py:373
+#, fuzzy
+msgid "Rows per load"
+msgstr "Hochladen erlauben"
+
+#: cps/spa_strings.py:374 cps/templates/cwa_settings.html:376
+#: cps/templates/cwa_settings.html:378
+msgid "Publication Date"
+msgstr "Veröffentlichungsdatum"
+
+#: cps/spa_strings.py:375
+#, fuzzy
+msgid "Date Added"
+msgstr "Hinzugefügt am"
+
+#: cps/spa_strings.py:376
+msgid "in the past N days"
+msgstr "in den letzten N Tagen"
+
+#: cps/spa_strings.py:377
+msgid "not in the past N days"
+msgstr "nicht in den letzten N Tagen"
 
 #: cps/spa_strings.py
 msgid "Book order"
@@ -4195,7 +4174,7 @@ msgstr ""
 #: cps/spa_strings.py
 #, python-brace-format
 msgid "Book {number}"
-msgstr "Band {number}"
+msgstr "Buch {number}"
 
 #: cps/spa_strings.py
 msgid "Books per page"
@@ -4356,10 +4335,6 @@ msgid "Copy link"
 msgstr "Link kopieren"
 
 #: cps/spa_strings.py
-msgid "Could not assign."
-msgstr ""
-
-#: cps/spa_strings.py
 msgid "Could not create shelf."
 msgstr "Regal konnte nicht erstellt werden."
 
@@ -4383,9 +4358,9 @@ msgstr "Vorschläge konnten nicht geladen werden."
 msgid "Could not load duplicates."
 msgstr "Duplikate konnten nicht geladen werden."
 
-#: cps/spa_strings.py
-msgid "Could not load e-readers."
-msgstr ""
+#: cps/spa_strings.py:487
+msgid "Could not load highlights."
+msgstr "Highlights konnten nicht geladen werden."
 
 #: cps/spa_strings.py
 msgid "Could not load highlights and notes."
@@ -4407,13 +4382,13 @@ msgstr "Laden dieser Textdatei fehlgeschlagen."
 msgid "Could not load users."
 msgstr "Benutzer konnten nicht geladen werden."
 
-#: cps/spa_strings.py
-msgid "Could not open that highlight."
-msgstr ""
+#: cps/spa_strings.py:492
+msgid "Could not read this comic archive."
+msgstr "Lesen des Comic-Archivs fehlgeschlagen."
 
-#: cps/spa_strings.py
-msgid "Could not open that search result."
-msgstr ""
+#: cps/spa_strings.py:493 cps/templates/detail.html:738
+msgid "Could not reload metadata"
+msgstr "Metadaten konnten nicht neu geladen werden."
 
 #: cps/spa_strings.py
 msgid "Could not read this comic archive."
@@ -4429,7 +4404,7 @@ msgstr "Regal konnte nicht umbenannt werden."
 
 #: cps/spa_strings.py
 msgid "Could not reset password."
-msgstr "Passwort Rücksetzung fehlgeschlagen."
+msgstr "Passwort zurücksetzen fehlgeschlagen"
 
 #: cps/spa_strings.py cps/templates/shelf_reorder.html
 msgid "Could not save order."
@@ -4438,10 +4413,6 @@ msgstr "Reihenfolge konnte nicht gespeichert werden."
 #: cps/spa_strings.py
 msgid "Could not save reader settings."
 msgstr "Konnte Reader-Einstellungen nicht speichern."
-
-#: cps/spa_strings.py
-msgid "Could not save that note."
-msgstr ""
 
 #: cps/spa_strings.py
 msgid "Could not save the default library filter."
@@ -4456,14 +4427,6 @@ msgid "Could not save title."
 msgstr "Titel konnte nicht gespeichert werden."
 
 #: cps/spa_strings.py
-msgid "Could not save your reading position."
-msgstr ""
-
-#: cps/spa_strings.py
-msgid "Could not search this book."
-msgstr ""
-
-#: cps/spa_strings.py
 msgid "Could not start the duplicate scan."
 msgstr "Duplikatsprüfung konnte nicht gestartet werden."
 
@@ -4471,9 +4434,9 @@ msgstr "Duplikatsprüfung konnte nicht gestartet werden."
 msgid "Could not update shelf."
 msgstr "Regal konnte nicht aktualisiert werden."
 
-#: cps/spa_strings.py
-msgid "Could not update your account setting."
-msgstr ""
+#: cps/spa_strings.py:502
+msgid "Couldn’t start a magic link. Please try again."
+msgstr "Konnte Magic Link nicht starten. Bitte noch einmal probieren."
 
 #: cps/spa_strings.py
 msgid "Couldn’t start a magic link. Please try again."
@@ -4550,9 +4513,9 @@ msgstr "Gerade am Lesen"
 msgid "Custom border colour"
 msgstr ""
 
-#: cps/spa_strings.py
-msgid "Custom columns"
-msgstr ""
+#: cps/spa_strings.py:520
+msgid "Database & library path"
+msgstr "Datenbanks- und Bibliothekspfad"
 
 #: cps/spa_strings.py
 msgid "Database & library path"
