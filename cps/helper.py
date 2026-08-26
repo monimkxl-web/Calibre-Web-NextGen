@@ -16,6 +16,7 @@ import regex
 import shutil
 import socket
 import platform
+from functools import partial
 from datetime import datetime, timedelta, timezone
 import requests
 import unidecode
@@ -26,6 +27,7 @@ from flask_babel import gettext as _
 from flask_babel import lazy_gettext as N_
 from flask_babel import get_locale
 from .cw_login import current_user
+from .cover_version import COVER_VERSION_ARG, cover_version_token
 from sqlalchemy.sql.expression import true, false, and_, or_, text, func
 from sqlalchemy.exc import InvalidRequestError, OperationalError
 from werkzeug.datastructures import Headers
@@ -42,7 +44,7 @@ except ImportError as e:
     advocate = requests
     UnacceptableAddressException = MissingSchema = BaseException
 
-from . import calibre_db, cli_param
+from . import calibre_db, cli_param, constants
 from .string_helper import strip_whitespaces
 from .tasks.convert import TaskConvert
 from . import logger, config, db, ub, fs
@@ -51,19 +53,24 @@ from .constants import (STATIC_DIR as _STATIC_DIR, CACHE_TYPE_THUMBNAILS, THUMBN
                         SUPPORTED_CALIBRE_BINARIES, EXTENSIONS_CONVERT_FROM, EXTENSIONS_CONVERT_TO)
 from .subproc_wrapper import process_wait, process_open
 from .services.file_move import copy_with_metadata_fallback
+from .services import parallel
 
 # Track books with pending thumbnail generation to prevent duplicate tasks
 _pending_thumbnail_books = set()
 
-import sys
-sys.path.insert(1, '/app/calibre-web-automated/scripts/')
-from cwa_db import CWA_DB
+from cps.cwa_db_loader import load_cwa_db
+CWA_DB = load_cwa_db().CWA_DB
 from .services.worker import WorkerThread, STAT_FINISH_SUCCESS
 from .tasks.mail import TaskEmail
 from .tasks.thumbnail import TaskClearCoverThumbnailCache, TaskGenerateCoverThumbnails
 from .tasks.metadata_backup import TaskBackupMetadata
 from .file_helper import get_temp_dir
-from .epub_helper import get_content_opf, create_new_metadata_backup, updateEpub, replace_metadata
+from .epub_helper import (
+    create_new_metadata_backup,
+    get_content_opf,
+    merge_kepub_metadata,
+    updateEpub,
+)
 from .embed_helper import do_calibre_export
 
 log = logger.create()
@@ -86,20 +93,30 @@ def mark_book_modified(book, *, set_dirty=True, unsync=False):
     The caller still owns the ``calibre_db.session.commit()``. ``kobo_sync_status``
     is imported lazily to keep this module's import graph unchanged.
     """
-    book.last_modified = datetime.now(timezone.utc)
+    # Strictly increasing per book. The wall clock has microsecond RESOLUTION
+    # but no uniqueness guarantee — successive datetime.now() calls can return
+    # the same value — and this column is now a cache key: two writes sharing a
+    # timestamp would share a URL, so the first image would stay in a browser's
+    # cache for a year while the file underneath had changed. Nudging past a
+    # same-instant collision costs a microsecond and removes the class.
+    #
+    # Bounded to a one-second window on purpose: a stored timestamp far in the
+    # future is bad data, and chaining +1us off it would keep the book in the
+    # future forever (and it also feeds Kobo's `last_modified > sync_token`
+    # selection). Beyond that window the clock wins.
+    now = datetime.now(timezone.utc)
+    previous = book.last_modified
+    if previous is not None:
+        if previous.tzinfo is None:
+            previous = previous.replace(tzinfo=timezone.utc)
+        if now <= previous < now + timedelta(seconds=1):
+            now = previous + timedelta(microseconds=1)
+    book.last_modified = now
     if set_dirty:
         calibre_db.set_metadata_dirty(book.id)
     if unsync:
         from . import kobo_sync_status
         kobo_sync_status.remove_synced_book(book.id, all=True)
-
-
-# Where the metadata/cover enforcer (scripts/cover_enforcer.py, driven by the
-# metadata-change-detector s6 service) watches for change logs. Env-overridable
-# for tests.
-CWA_METADATA_CHANGE_LOGS_DIR = os.environ.get(
-    "CWA_METADATA_CHANGE_LOGS_DIR",
-    "/app/calibre-web-automated/metadata_change_logs")
 
 
 def log_metadata_change(book, changed=None):
@@ -135,10 +152,10 @@ def log_metadata_change(book, changed=None):
         'timestamp': datetime.now().isoformat(),
     }
     try:
-        os.makedirs(CWA_METADATA_CHANGE_LOGS_DIR, exist_ok=True)
+        os.makedirs(constants.CWA_METADATA_CHANGE_LOGS_DIR, exist_ok=True)
         now = datetime.now()
         log_path = os.path.join(
-            CWA_METADATA_CHANGE_LOGS_DIR,
+            constants.CWA_METADATA_CHANGE_LOGS_DIR,
             f'{now.strftime("%Y%m%d%H%M%S")}-{book.id}.json')
         with open(log_path, 'w', encoding='utf-8') as f:
             json.dump(payload, f, indent=4, ensure_ascii=False)
@@ -335,7 +352,7 @@ def get_convert_options(book):
 
 # Convert existing book entry to new format
 def convert_book_format(book_id, calibre_path, old_book_format, new_book_format, user_id,
-                        ereader_mail=None, subject=None, blocking=False):
+                        ereader_mail=None, subject=None, blocking=False, timeout=120):
     book = calibre_db.get_book(book_id)
     data = calibre_db.get_book_format(book.id, old_book_format)
     if not data:
@@ -372,7 +389,12 @@ def convert_book_format(book_id, calibre_path, old_book_format, new_book_format,
     task = TaskConvert(file_path, book.id, txt, settings, ereader_mail, user_id)
     WorkerThread.add(user_id, task)
     if blocking:
-        finished = task.done_event.wait(timeout=120)
+        # Only the context-free Event wait crosses onto the bounded native
+        # thread pool. url_for(), translations, DB access, and task creation
+        # above must remain on the request greenlet: Flask contextvars do not
+        # propagate through gevent.threadpool.ThreadPool.
+        from .services.parallel import run_blocking
+        finished = run_blocking(lambda: task.done_event.wait(timeout=timeout))
         if not finished:
             return _("Conversion timed out for book id: %(book)d", book=book_id)
         if task.stat != STAT_FINISH_SUCCESS:
@@ -601,34 +623,73 @@ def get_sorted_author(value):
     return value2
 
 
-def book_is_in_progress(book_id, read_status_value, read_column_configured, user):
-    """Return True when a book is sync-driven "currently reading".
+# SQLite builds vary in their host-parameter ceiling. Keep IN clauses below the
+# conservative historical limit while leaving ordinary list pages as one query.
+SQLITE_IN_CHUNK_SIZE = 900
+
+
+def book_in_progress_ids(book_read_statuses, read_column_configured, user):
+    """Return the sync-driven "currently reading" ids from a batch of books.
 
     The single source of truth for the tri-state in-progress marker shown on the
-    book detail page (fork #509/#634). Mirrors ``web.show_book``'s
+    classic detail page and in the SPA (fork #509/#634/#1702). Mirrors
+    ``web.show_book``'s
     ``read_status_raw == STATUS_IN_PROGRESS`` derivation so the classic detail
-    page and the new-UI (SPA) book page never disagree — the exact class of
-    read-state drift that fork #579/#637 fixed for the "read" badge.
+    page, SPA detail and SPA list never disagree — the exact class of read-state
+    drift that fork #579/#637 fixed for the "read" badge.
 
+    ``book_read_statuses`` is an iterable of ``(book_id, read_status_value)``.
     ``read_status_value`` is the third column returned by
     ``calibre_db.get_book_read_archived`` — the built-in ``ub.ReadBook.read_status``
     (0/1/2/None) when no custom read column is configured, or the custom column's
     boolean-ish value when one is. In-progress is a tri-state KOReader/Kobo sync
     writes only to ``ub.ReadBook``, so with a custom read column configured the
     flag must be read from ``ub.ReadBook`` regardless of which column is linked.
+
+    The custom-column query is deliberately batch-shaped: one query resolves an
+    ordinary SPA list page, while oversized caller-controlled pages are split
+    into bounded IN clauses. The single-book helper below delegates to the same
+    derivation. A truthy custom value is finished and is filtered out even if an
+    old IN_PROGRESS ``ReadBook`` row remains underneath it.
     """
-    if user is None or not user.is_authenticated or getattr(user, "is_anonymous", False):
-        return False
+    statuses = {int(book_id): value for book_id, value in book_read_statuses}
+    if not statuses:
+        return set()
+    try:
+        authenticated = (user is not None and user.is_authenticated
+                         and not getattr(user, "is_anonymous", False))
+    except (AttributeError, RuntimeError):
+        # Bare Flask unit contexts and startup/reconnect windows may leave the
+        # LocalProxy unresolved. They have no authenticated per-user state.
+        authenticated = False
+    if not authenticated:
+        return set()
     if read_column_configured:
-        # A finished custom-column value is unambiguous — never in-progress.
-        if read_status_value:
-            return False
-        row = ub.session.query(ub.ReadBook).filter(
-            ub.ReadBook.user_id == int(user.id),
-            ub.ReadBook.book_id == book_id,
-            ub.ReadBook.read_status == ub.ReadBook.STATUS_IN_PROGRESS).first()
-        return row is not None
-    return read_status_value == ub.ReadBook.STATUS_IN_PROGRESS
+        # A finished custom-column value is unambiguous — never in-progress,
+        # including when a stale sync row still says otherwise.
+        eligible_ids = sorted(
+            book_id for book_id, value in statuses.items() if not value)
+        if not eligible_ids:
+            return set()
+        in_progress_ids = set()
+        for start in range(0, len(eligible_ids), SQLITE_IN_CHUNK_SIZE):
+            chunk = eligible_ids[start:start + SQLITE_IN_CHUNK_SIZE]
+            rows = ub.session.query(ub.ReadBook.book_id).filter(
+                ub.ReadBook.user_id == int(user.id),
+                ub.ReadBook.book_id.in_(chunk),
+                ub.ReadBook.read_status == ub.ReadBook.STATUS_IN_PROGRESS).all()
+            in_progress_ids.update(int(row[0]) for row in rows)
+        return in_progress_ids
+    return {
+        book_id for book_id, value in statuses.items()
+        if value == ub.ReadBook.STATUS_IN_PROGRESS
+    }
+
+
+def book_is_in_progress(book_id, read_status_value, read_column_configured, user):
+    """Return True for one book using the shared batch read-state derivation."""
+    return int(book_id) in book_in_progress_ids(
+        ((book_id, read_status_value),), read_column_configured, user)
 
 
 def reset_reading_position(session, user_id, book_id):
@@ -664,22 +725,56 @@ def reset_reading_position(session, user_id, book_id):
         ub.KoboReadingState.book_id == book_id).first()
     if kobo_state is not None and kobo_state.current_bookmark is not None:
         bookmark = kobo_state.current_bookmark
-        if (bookmark.progress_percent is not None
-                or bookmark.content_source_progress_percent is not None):
+        # #627: this used to null only the two percentages, which left the rest
+        # of the position behind. ``created_at`` renders as "Started reading",
+        # and ``location_*`` is serialised straight back to the device by
+        # ``kobo.get_current_bookmark_response`` as ``Location`` — so a Kobo
+        # could restore the exact position the user had just cleared. Clear the
+        # whole payload so "unread" means unread on every surface.
+        #
+        # ``last_modified`` is deliberately NOT cleared: its ``onupdate`` bump
+        # is the mechanism by which this reset reaches the device as the newest
+        # reading state on the next sync (see the note above).
+        if any(value is not None for value in (
+                bookmark.progress_percent,
+                bookmark.content_source_progress_percent,
+                bookmark.created_at,
+                bookmark.location_value,
+                bookmark.location_type,
+                bookmark.location_source)):
             bookmark.progress_percent = None
             bookmark.content_source_progress_percent = None
+            bookmark.created_at = None
+            bookmark.location_value = None
+            bookmark.location_type = None
+            bookmark.location_source = None
             cleared += 1
+        # ``KoboStatistics`` (spent/remaining reading minutes) is deliberately
+        # NOT cleared here, and clearing it would be worse than leaving it.
+        # ``kobo.get_statistics_response`` omits a counter whose value is None,
+        # and the PUT handler reads each counter with ``.get()`` and only writes
+        # it when it is not None — so on this protocol an absent field means
+        # "unchanged", not "cleared". Nulling the columns would emit a
+        # statistics object the device reads as a no-op, keep its own 212
+        # minutes, and push them straight back on its next PUT. It is also out
+        # of scope: those are historical reading-time totals, not position.
     # #683 follow-up: the "Currently reading" tri-state lives ONLY in
     # ub.ReadBook.read_status (STATUS_IN_PROGRESS) — KOReader/Kobo sync and the
     # web-reader open write it there regardless of a configured custom read
     # column (fork #634/#509). Clearing the percentage above is not enough: the
     # "Currently reading" badge/shelf reads that tri-state, so leaving it at
     # IN_PROGRESS keeps the marker on after "mark unread". This bit the reporter
-    # on a custom-read-column install, where the unread toggle flips only the
-    # custom column and never touched ub.ReadBook at all. Fold the marker back to
-    # UNREAD here so "unread" is a genuine reset everywhere. FINISHED is left
-    # alone (only IN_PROGRESS is filtered), and a device that still holds a
-    # position re-establishes it on its next sync — the device owns its state.
+    # on a custom-read-column install, where the unread toggle flipped only the
+    # custom column. Fold the marker back to UNREAD here so "unread" is a
+    # genuine reset everywhere, and a device that still holds a position
+    # re-establishes it on its next sync — the device owns its state.
+    #
+    # FINISHED is deliberately left alone (only IN_PROGRESS is filtered): this
+    # function resets a *position*, and both callers set the read status
+    # themselves around it — the default branch before, the custom-column branch
+    # after via ``mirror_read_status_to_readbook`` (#1343). Filtering FINISHED
+    # here too would make a position reset silently un-read a book for any
+    # future caller that only wanted the percentage cleared.
     read_row = session.query(ub.ReadBook).filter(
         ub.ReadBook.user_id == uid,
         ub.ReadBook.book_id == book_id,
@@ -701,6 +796,48 @@ def reset_reading_position(session, user_id, book_id):
     return cleared
 
 
+def get_kosync_progress_display(session, user_id, book_id):
+    """Return ``(progress_percent, last_synced, started_reading)`` for one
+    user's book, or ``(None, None, None)`` when there is no synced position.
+
+    The three values are one unit. They all describe a synced reading position,
+    so they appear and disappear together: without a percentage the two
+    timestamps describe nothing. Rendering them independently is how a book the
+    user had just marked unread kept showing "Started reading", next to a "Last
+    synced" that ``KoboBookmark.last_modified``'s ``onupdate`` had just moved
+    forward to the moment of the reset (#627).
+
+    Gating on the percentage here, rather than only clearing the columns in
+    ``reset_reading_position``, is also what repairs rows an older build already
+    half-reset — no migration needed.
+
+    Resolving this in one place keeps the classic detail page and the SPA book
+    API from drifting apart; both previously inlined this same query, so a fix
+    to one silently missed the other. Timestamps come back as stored (naive
+    UTC); callers do their own formatting.
+    """
+    # The whole resolution stays inside one defensive boundary, not just the
+    # parent query: ``current_bookmark`` is a lazily-loaded relationship, so it
+    # can issue a second SELECT and raise (locked DB, invalidated connection)
+    # after the first one already succeeded. Both call sites previously wrapped
+    # this in their own broad try/except and degraded to "no progress"; a book
+    # page must not 500 because the reading position could not be read.
+    try:
+        kobo_state = (session.query(ub.KoboReadingState)
+                      .filter(ub.KoboReadingState.user_id == int(user_id),
+                              ub.KoboReadingState.book_id == book_id)
+                      .first())
+        if kobo_state is None or kobo_state.current_bookmark is None:
+            return None, None, None
+        bookmark = kobo_state.current_bookmark
+        if bookmark.progress_percent is None:
+            return None, None, None
+        return bookmark.progress_percent, bookmark.last_modified, bookmark.created_at
+    except Exception:  # pragma: no cover - defensive around DB/session errors
+        log.debug("Could not load KOReader progress for book %s", book_id, exc_info=True)
+        return None, None, None
+
+
 def _get_kosync_checksums_for_book(book_id):
     """Return request-independent KOSync document keys for a Calibre book."""
     try:
@@ -710,6 +847,47 @@ def _get_kosync_checksums_for_book(book_id):
     except Exception as ex:  # pragma: no cover - defensive during DB startup
         log.warning("Could not resolve KOSync checksums for book %s: %s", book_id, ex)
         return []
+
+
+def mirror_read_status_to_readbook(session, user_id, book_id, finished):
+    """Mirror a custom-read-column toggle into ``ub.ReadBook.read_status`` (#1343).
+
+    When an admin designates a Calibre custom column as the read marker, the
+    detail page reads read-status from *that* column — but ``ub.ReadBook`` is
+    not thereby unused. KOReader/Kobo sync and the web reader write the
+    tri-state there unconditionally (``kosync.update_book_read_status``), the
+    "Currently reading" marker reads it (``book_is_in_progress``), and since
+    #1340 the web reader refuses to share a position for a book whose row says
+    FINISHED. Leaving the column and the row to disagree therefore produced two
+    bugs at once: "mark read" protected nothing because no FINISHED row existed,
+    and "mark unread" could not clear a FINISHED row the browser had written —
+    wedging every later reader save with no way back through the UI.
+
+    So the column is the display carrier, and this keeps the sync carrier in
+    step with it. Both directions matter: FINISHED on set is what makes the
+    guard fire, UNREAD on clear is the escape hatch that keeps it temporary.
+
+    ``kosync._mark_custom_read_column`` is the same mirror in the other
+    direction (a device completion reaching the column). That one is
+    deliberately sticky — a sync must not un-read a book — whereas this one
+    follows the toggle both ways, because here the user is the one asking.
+
+    Only ``read_status`` is touched. ``times_started_reading`` and the position
+    rows belong to ``reset_reading_position``, which the caller runs on clear.
+
+    Marking unread when no row exists writes nothing: absent already means
+    unread, and inventing a row per never-read book is just churn.
+    """
+    uid = int(user_id)
+    row = session.query(ub.ReadBook).filter(
+        ub.ReadBook.user_id == uid,
+        ub.ReadBook.book_id == book_id).first()
+    if row is None:
+        if not finished:
+            return
+        row = ub.ReadBook(user_id=uid, book_id=book_id)
+        session.add(row)
+    row.read_status = ub.ReadBook.STATUS_FINISHED if finished else ub.ReadBook.STATUS_UNREAD
 
 
 def edit_book_read_status(book_id, read_status=None):
@@ -725,8 +903,16 @@ def edit_book_read_status(book_id, read_status=None):
             else:
                 book.read_status = ub.ReadBook.STATUS_FINISHED if read_status else ub.ReadBook.STATUS_UNREAD
         else:
+            # The same inversion the custom-column branch had: this used to set
+            # FINISHED unconditionally, so an explicit "mark unread" for a book
+            # with no row yet marked it READ. Reachable from the API
+            # (`cps/api/books.py`), bulk edit (`cps/editbooks.py`) and anywhere
+            # else that passes read_status=False. A bare toggle (None) on an
+            # absent row still means "mark read".
             read_book = ub.ReadBook(user_id=current_user.id, book_id=book_id)
-            read_book.read_status = ub.ReadBook.STATUS_FINISHED
+            read_book.read_status = (ub.ReadBook.STATUS_FINISHED
+                                     if read_status is None or read_status
+                                     else ub.ReadBook.STATUS_UNREAD)
             book = read_book
         now_unread = book.read_status == ub.ReadBook.STATUS_UNREAD
         if not book.kobo_reading_state:
@@ -753,10 +939,18 @@ def edit_book_read_status(book_id, read_status=None):
                 calibre_db.session.commit()
                 now_unread = not book_read_status[0].value
             else:
+                # ``value=read_status or 1`` marked the book READ for an
+                # explicit ``read_status=False`` — asking to un-read a book that
+                # had no column row yet did the opposite of what was asked, and
+                # would now push that same inversion into ub.ReadBook below.
+                # Absent means unread, so an explicit request is honoured and a
+                # bare toggle (None) still means "mark read".
+                new_value = True if read_status is None else bool(read_status)
                 cc_class = db.cc_classes[config.config_read_column]
-                new_cc = cc_class(value=read_status or 1, book=book_id)
+                new_cc = cc_class(value=new_value, book=book_id)
                 calibre_db.session.add(new_cc)
                 calibre_db.session.commit()
+                now_unread = not new_value
         except (KeyError, AttributeError, IndexError):
             log.error(
                 "Custom Column No.{} does not exist in calibre database".format(config.config_read_column))
@@ -769,7 +963,14 @@ def edit_book_read_status(book_id, read_status=None):
         # marking unread there also clears the ghost "% read".
         if now_unread:
             reset_reading_position(ub.session, current_user.id, book_id)
-            ub.session_commit("Reading progress reset for book {}".format(book_id))
+        # #1343: the custom column is the *display* carrier; ub.ReadBook is the
+        # *sync* carrier that KOReader/Kobo and the web reader write regardless
+        # of it. Left unmirrored the two disagree, and since #1340 that
+        # disagreement is user-visible in both directions — see
+        # mirror_read_status_to_readbook. Runs after the reset above so that
+        # keeps owning the position rows and its own accounting.
+        mirror_read_status_to_readbook(ub.session, current_user.id, book_id, not now_unread)
+        ub.session_commit("Read status updated for book {}".format(book_id))
     return ""
 
 
@@ -1247,6 +1448,120 @@ def delete_book(book, calibrepath, book_format):
         return delete_book_file(book, calibrepath, book_format)
 
 
+# ############################### Cover cache policy ##################################################################
+#
+# A cover response may be cached for a year. What makes that safe is that the
+# URL changes when the cover changes — the stored copy is never invalidated.
+# Two conditions must BOTH hold before the long lifetime is granted, and they
+# are the whole policy:
+#
+#   1. The URL carries a ``c=`` token that MATCHES this book's current cover
+#      version (``cover_version.cover_version_token`` — microsecond-resolution
+#      ``Books.last_modified``, the column ``mark_book_modified`` stamps). A
+#      token is not taken on trust: an arbitrary or stale ``c=`` value names a
+#      version we are not serving, so it gets the ordinary revalidating answer.
+#      This is also what stops a *series* cover URL — whose ``c=`` is a rolling
+#      calendar stamp, not a book version — from pinning a book cover it fell
+#      through to.
+#   2. The bytes being sent are the ones that URL will ALWAYS name. A request
+#      for ``sm``/``md``/``lg`` whose thumbnail does not exist yet is answered
+#      from the original ``cover.jpg`` while generation is queued in the
+#      background; that response is a *stand-in*, and the same URL will serve
+#      the real thumbnail minutes later. Marking it immutable would pin the
+#      full-size original for a year and defeat the resizing entirely, so a
+#      fallback stays revalidating. ``og`` and the bare ``/cover/<id>`` ask for
+#      the original, so for those the original IS canonical.
+#
+# Anything that fails either condition keeps the framework default —
+# ``Cache-Control: no-cache``, i.e. revalidate against the ETag ``send_file``
+# already emits. That is the behaviour on main for every cover URL, so nothing
+# regresses; caching is added only where it can be proven correct.
+#
+# ``private``, never ``public``, plus an explicit ``Vary: Cookie``:
+# ``get_book_cover`` resolves the book through ``get_filtered_book``, which
+# applies the CURRENT USER's visibility (hidden and archived books included).
+# ``private`` keeps shared caches out; ``Vary: Cookie`` keeps one browser
+# profile from reusing user A's cover for user B after a re-login. Flask
+# already adds that ``Vary`` as a side effect of touching the session — it is
+# restated here so the guarantee is the code's, not a side effect's.
+#
+# What this does NOT cover, stated so nobody reads more into it than is there:
+#   * A cover replaced OUTSIDE the app (editing ``cover.jpg`` on disk, or in
+#     Google Drive, without touching the database) does not move
+#     ``last_modified``. Versioning is only as good as the timestamp, and
+#     out-of-band file edits are not supported by it.
+#   * The token comes from a wall clock. ``mark_book_modified`` guarantees it
+#     strictly increases for SEQUENTIAL writes to one book, which is what a
+#     clock's lack of uniqueness would otherwise break; two genuinely CONCURRENT
+#     writes to the same book read the same previous value and can still land on
+#     one token. That race already decides which cover.jpg survives by
+#     last-write-wins, so both clients end up naming the file that won — but it
+#     is a wall clock, not an atomic revision, and this is where that shows.
+#   * An already-open page keeps the URL it rendered with until it re-renders.
+#     Versioning invalidates on the next fetch, it does not push.
+COVER_VERSIONED_CACHE_CONTROL = "private, max-age=31536000, immutable"
+
+
+def cover_cache_control(book, canonical):
+    """The Cache-Control value for this cover response, or None to leave the
+    framework default (``no-cache``) in place.
+
+    ``canonical`` is the caller's answer to condition 2 above: whether the
+    bytes about to be sent are the ones this URL permanently names.
+    """
+    try:
+        if not canonical:
+            return None
+        from flask import has_request_context, request
+        if not has_request_context():
+            return None
+        token = (request.args.get(COVER_VERSION_ARG) or "").strip()
+        if not token:
+            return None
+        expected = cover_version_token(book)
+        if not expected or token != expected:
+            return None
+        return COVER_VERSIONED_CACHE_CONTROL
+    except Exception:  # pragma: no cover - defensive; never fail a cover request
+        return None
+
+
+def apply_cover_cache_headers(response, book, canonical):
+    """Stamp the immutable policy on a cover response when it is earned, and
+    the revalidating default when it is not.
+
+    The default is set EXPLICITLY rather than relied upon. ``send_file`` emits
+    ``no-cache`` on its own, but the Google Drive branch builds a plain
+    ``Response`` with no cache directives at all — which a browser is free to
+    treat as heuristically fresh. "Everything that does not earn the long
+    lifetime revalidates" is a claim this policy makes, so it has to be written
+    down rather than inherited from whichever helper produced the response.
+    """
+    try:
+        cache_control = cover_cache_control(book, canonical)
+        if cache_control:
+            response.headers["Cache-Control"] = cache_control
+            # Explicit rather than inherited: the cover a user may see depends
+            # on their session, so the browser's cache key must include it.
+            response.vary.add("Cookie")
+        elif not response.headers.get("Cache-Control"):
+            response.headers["Cache-Control"] = "no-cache"
+    except Exception:  # pragma: no cover - defensive; never fail a cover request
+        pass
+    return response
+
+
+def send_cover_from_directory(directory, filename, book, canonical):
+    """``send_from_directory`` for cover bytes, with the cache policy applied.
+
+    ETag / Last-Modified / conditional-304 / Range handling is left to
+    ``send_file`` untouched; this only decides how long the client may reuse the
+    answer without asking again.
+    """
+    return apply_cover_cache_headers(send_from_directory(directory, filename),
+                                     book, canonical)
+
+
 def get_cover_on_failure():
     try:
         return send_from_directory(_STATIC_DIR, "generic_cover.svg")
@@ -1283,8 +1598,11 @@ def get_book_cover_internal(book, resolution=None):
         if resolution:
             cache = fs.FileSystem()
             # Check for both webp and jpg thumbnails, generate missing ones
-            webp_thumb = get_book_cover_thumbnail_by_format(book, resolution, 'webp')
-            jpg_thumb = get_book_cover_thumbnail_by_format(book, resolution, 'jpg')
+            thumbnails = get_book_cover_thumbnails_by_formats(
+                book, resolution, ('webp', 'jpg')
+            )
+            webp_thumb = thumbnails.get('webp')
+            jpg_thumb = thumbnails.get('jpg')
 
             # CWA #1339 (@Altycoder): treat content-stale thumbnails as
             # missing. The Thumbnail table keys on `entity_id = book.id`,
@@ -1367,8 +1685,35 @@ def get_book_cover_internal(book, resolution=None):
                 # Fallback if we can't determine request context
                 thumbnail_to_serve = webp_thumb if webp_exists else (jpg_thumb if jpg_exists else None)
             if thumbnail_to_serve:
-                return send_from_directory(cache.get_cache_file_dir(thumbnail_to_serve.filename, CACHE_TYPE_THUMBNAILS),
-                                           thumbnail_to_serve.filename)
+                # Canonical only when BOTH formats are already on disk and both
+                # carry a generation time.
+                #
+                # Both formats: when one is missing, generation was queued above
+                # and the *other* format is being served as a stand-in — a web
+                # request falls back to JPEG, a Kobo one to WebP. Minutes later
+                # the same URL selects the preferred format instead, so pinning
+                # the stand-in would freeze the wrong representation for a year.
+                #
+                # Both generated_at: a row with no generation time cannot be
+                # compared against book.last_modified, so the staleness check
+                # above cannot prove it belongs to the current cover (that is
+                # exactly the CWA #1339 shape — a thumbnail left behind by a
+                # previous book at the same id). Unprovable is not cacheable.
+                canonical_thumbnail = bool(
+                    webp_exists and jpg_exists
+                    and getattr(webp_thumb, "generated_at", None) is not None
+                    and getattr(jpg_thumb, "generated_at", None) is not None)
+                return send_cover_from_directory(
+                    cache.get_cache_file_dir(thumbnail_to_serve.filename, CACHE_TYPE_THUMBNAILS),
+                    thumbnail_to_serve.filename, book, canonical=canonical_thumbnail)
+
+        # Everything below serves the ORIGINAL cover.jpg. That is canonical only
+        # when the URL asked for the original (``og`` -> COVER_THUMBNAIL_ORIGINAL
+        # == 0, or no resolution at all). Reaching here WITH a resolution means
+        # the thumbnail was missing or stale and generation was queued above —
+        # the same URL will serve the real thumbnail shortly, so this response
+        # must stay revalidating or the full-size stand-in gets pinned for a year.
+        canonical = not resolution
 
         # Send the book cover from Google Drive if configured
         if config.config_use_google_drive:
@@ -1377,7 +1722,8 @@ def get_book_cover_internal(book, resolution=None):
                     return get_cover_on_failure()
                 cover_file = gd.get_cover_via_gdrive(book.path)
                 if cover_file:
-                    return Response(cover_file, mimetype='image/jpeg')
+                    return apply_cover_cache_headers(
+                        Response(cover_file, mimetype='image/jpeg'), book, canonical)
                 else:
                     log.error('{}/cover.jpg not found on Google Drive'.format(book.path))
                     return get_cover_on_failure()
@@ -1389,7 +1735,7 @@ def get_book_cover_internal(book, resolution=None):
         else:
             cover_file_path = os.path.join(config.get_book_path(), book.path)
             if os.path.isfile(os.path.join(cover_file_path, "cover.jpg")):
-                return send_from_directory(cover_file_path, "cover.jpg")
+                return send_cover_from_directory(cover_file_path, "cover.jpg", book, canonical)
             else:
                 return get_cover_on_failure()
     else:
@@ -1455,6 +1801,27 @@ def get_book_cover_thumbnail_by_format(book, resolution, format):
                 .filter(ub.Thumbnail.format == format)
                 .filter(or_(ub.Thumbnail.expiration.is_(None), ub.Thumbnail.expiration > datetime.now(timezone.utc)))
                 .first())
+
+
+def get_book_cover_thumbnails_by_formats(book, resolution, formats):
+    """Get the first non-expired cover thumbnail for each requested format."""
+    if not book or not book.has_cover:
+        return {}
+
+    thumbnails = (ub.session
+                  .query(ub.Thumbnail)
+                  .filter(ub.Thumbnail.type == THUMBNAIL_TYPE_COVER)
+                  .filter(ub.Thumbnail.entity_id == book.id)
+                  .filter(ub.Thumbnail.resolution == resolution)
+                  .filter(ub.Thumbnail.format.in_(formats))
+                  .filter(or_(ub.Thumbnail.expiration.is_(None),
+                              ub.Thumbnail.expiration > datetime.now(timezone.utc)))
+                  .order_by(ub.Thumbnail.format.asc(), ub.Thumbnail.id.asc())
+                  .all())
+    first_by_format = {}
+    for thumbnail in thumbnails:
+        first_by_format.setdefault(thumbnail.format, thumbnail)
+    return first_by_format
 
 
 def get_series_thumbnail_on_failure(series_id, resolution):
@@ -1918,11 +2285,17 @@ def do_kepubify_metadata_replace(book, file_path):
 
     tree, cf_name = get_content_opf(file_path)
     package = create_new_metadata_backup(book, custom_columns, current_user.locale, _("Cover"), lang_type=2)
-    content = replace_metadata(tree, package)
+    content = merge_kepub_metadata(tree, package)
     tmp_dir = get_temp_dir()
     temp_file_name = str(uuid4())
     # open zipfile and replace metadata block in content.opf
-    updateEpub(file_path, os.path.join(tmp_dir, temp_file_name + ".kepub"), cf_name, content)
+    parallel.run_blocking(partial(
+        updateEpub,
+        file_path,
+        os.path.join(tmp_dir, temp_file_name + ".kepub"),
+        cf_name,
+        content,
+    ))
     return tmp_dir, temp_file_name
 
 
@@ -2049,16 +2422,28 @@ def get_download_link(book_id, book_format, client):
         abort(404)
 
     data1 = calibre_db.get_book_format(book.id, book_format.upper())
-    if not data1 and book_format == "kepub" and config.config_kepubifypath:
+    if (not data1 and book_format == "kepub" and config.config_kepubifypath
+            and config.config_kobo_prefer_kepub):
         data1 = calibre_db.get_book_format(book.id, "EPUB")
         if data1:
-            log.info("KEPUB not found for book %d; converting on demand", book.id)
-            err = convert_book_format(book.id, config.get_book_path(), 'EPUB', 'KEPUB', None, blocking=True)
-            if not err:
-                data1 = calibre_db.get_book_format(book.id, "KEPUB")
-            else:
-                log.error("On-demand KEPUB conversion failed for book %d: %s", book.id, err)
+            # The worker is single-threaded, so an on-demand conversion cannot
+            # start until the composite startup backfill has finished. Serve
+            # EPUB immediately instead of waiting 25 seconds and enqueuing a
+            # duplicate conversion behind it.
+            from .tasks.kepub_backfill import is_kepub_backfill_pending
+            if is_kepub_backfill_pending():
+                log.info("KEPUB backfill is in flight for book %d; serving EPUB", book.id)
                 book_format = "epub"
+            else:
+                log.info("KEPUB not found for book %d; converting on demand", book.id)
+                err = convert_book_format(
+                    book.id, config.get_book_path(), 'EPUB', 'KEPUB', None,
+                    blocking=True, timeout=25)
+                if not err:
+                    data1 = calibre_db.get_book_format(book.id, "KEPUB")
+                else:
+                    log.error("On-demand KEPUB conversion failed for book %d: %s", book.id, err)
+                    book_format = "epub"
     if not data1:
         log.error("Requested format %s for book id %s not found in database", book_format.upper(), book_id)
         abort(404)

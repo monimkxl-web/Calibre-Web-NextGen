@@ -38,18 +38,33 @@ import io
 import json
 import os
 import re
-import tempfile
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
 from flask import Blueprint, Response, abort, flash, jsonify, redirect, request, url_for
 from flask_babel import gettext as _
+from sqlalchemy import and_, func
+from sqlalchemy.exc import SQLAlchemyError
 
 from . import calibre_db, logger, ub
 from .cw_login import current_user
 from .render_template import render_title_template
-from .services.kobo_import import looks_like_sqlite, parse_kobo_bookmarks
+from .services.annotation_types import (
+    to_storage_type,
+    type_for_webreader_annotation,
+)
+from .services.annotation_colors import (
+    WEBREADER_COLOR_NAMES,
+    to_display_name,
+    to_storage_color,
+)
+from .services.kobo_import import (
+    KoboUploadError,
+    MAX_KOBO_DATABASE_UPLOAD_BYTES,
+    parse_kobo_bookmarks,
+    temporary_kobo_database,
+)
 from .usermanagement import user_login_required
 
 log = logger.create()
@@ -58,7 +73,211 @@ annotations_bp = Blueprint("annotations", __name__)
 
 # Defense-in-depth file-size cap. Typical real-device KoboReader.sqlite
 # files are 30-50 MB; reject anything over 100 MB.
-MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_UPLOAD_BYTES = MAX_KOBO_DATABASE_UPLOAD_BYTES
+
+
+def _commit_required(commit):
+    """Raise when CWNG's commit wrapper reports a rolled-back write."""
+    if commit() is False:
+        raise RuntimeError("database commit did not land")
+
+
+def _database_error_response(operation):
+    """Roll back a failed API write and keep the response JSON-shaped."""
+    try:
+        ub.session.rollback()
+    except Exception:
+        log.exception("annotations: rollback failed after %s", operation)
+    log.exception("annotations: %s failed", operation)
+    return jsonify({"error": "database_error"}), 500
+
+
+def _owned_device(public_id, user_id, session):
+    return session.query(ub.Device).filter(
+        ub.Device.public_id == public_id, ub.Device.user_id == user_id,
+    ).first()
+
+
+def _device_json(device, annotation_count=0):
+    return {
+        "public_id": device.public_id,
+        "label": device.display_name,
+        "type": device.kind,
+        "model": device.model,
+        "firmware": device.firmware_version,
+        "first_seen": device.first_seen_at.isoformat() if device.first_seen_at else None,
+        "last_seen": device.last_seen_at.isoformat() if device.last_seen_at else None,
+        "annotation_count": int(annotation_count),
+        "active": bool(device.active),
+    }
+
+
+def list_annotation_devices(*, user_id, session, active_only=False):
+    """List devices with one aggregate assigned-annotation count query."""
+    query = (
+        session.query(ub.Device, func.count(ub.Annotation.id))
+        .outerjoin(ub.Annotation, and_(
+            ub.Annotation.assigned_device_id == ub.Device.id,
+            ub.Annotation.user_id == user_id,
+        ))
+        .filter(ub.Device.user_id == user_id)
+    )
+    if active_only:
+        query = query.filter(ub.Device.active.is_(True))
+    rows = query.group_by(ub.Device.id).order_by(ub.Device.display_name, ub.Device.id).all()
+    return [_device_json(device, count) for device, count in rows]
+
+
+def rename_annotation_device(public_id, *, user_id, label, session, commit):
+    if not isinstance(label, str) or label != label.strip() or not 1 <= len(label) <= 60:
+        raise ValueError("device label must be 1-60 characters without surrounding whitespace")
+    if any(ord(char) < 32 or ord(char) == 127 for char in label):
+        raise ValueError("device label contains control characters")
+    device = _owned_device(public_id, user_id, session)
+    if device is None:
+        return None
+    device.display_name = label
+    _commit_required(commit)
+    return device
+
+
+def device_annotation_counts(public_id, *, user_id, session):
+    device = _owned_device(public_id, user_id, session)
+    if device is None:
+        return None
+    origin = session.query(func.count(ub.Annotation.id)).filter(
+        ub.Annotation.user_id == user_id, ub.Annotation.origin_device_id == device.id,
+    ).scalar()
+    assigned = session.query(func.count(ub.Annotation.id)).filter(
+        ub.Annotation.user_id == user_id, ub.Annotation.assigned_device_id == device.id,
+    ).scalar()
+    return device, {"origin_count": int(origin), "assigned_count": int(assigned)}
+
+
+def soft_delete_annotation_device(public_id, *, user_id, session, commit):
+    found = device_annotation_counts(public_id, user_id=user_id, session=session)
+    if found is None:
+        return None
+    device, counts = found
+    assigned = session.query(ub.Annotation).filter(
+        ub.Annotation.user_id == user_id, ub.Annotation.assigned_device_id == device.id,
+    ).all()
+    for annotation in assigned:
+        snapshot = session.query(ub.DeviceRetiredAssignment).filter_by(
+            device_id=device.id, annotation_id=annotation.id,
+        ).first()
+        if snapshot is None:
+            session.add(ub.DeviceRetiredAssignment(device_id=device.id, annotation_id=annotation.id))
+        annotation.assigned_device_id = None
+        annotation.routing_revision = (annotation.routing_revision or 0) + 1
+    session.query(ub.AnnotationDeviceState).filter_by(device_id=device.id).update(
+        {ub.AnnotationDeviceState.desired: False}, synchronize_session=False,
+    )
+    device.active = False
+    _commit_required(commit)
+    return device, counts
+
+
+def restore_annotation_device(public_id, *, user_id, session, commit):
+    device = _owned_device(public_id, user_id, session)
+    if device is None:
+        return None
+    restored = 0
+    conflicts = 0
+    snapshots = session.query(ub.DeviceRetiredAssignment).filter_by(device_id=device.id).all()
+    for snapshot in snapshots:
+        annotation = session.query(ub.Annotation).filter_by(id=snapshot.annotation_id, user_id=user_id).first()
+        if annotation is not None and annotation.assigned_device_id is None:
+            annotation.assigned_device_id = device.id
+            annotation.routing_revision = (annotation.routing_revision or 0) + 1
+            state = session.query(ub.AnnotationDeviceState).filter_by(
+                annotation_id=annotation.id, device_id=device.id,
+            ).first()
+            if state is None:
+                state = ub.AnnotationDeviceState(annotation_id=annotation.id, device_id=device.id)
+                session.add(state)
+            state.desired = True
+            restored += 1
+        elif annotation is not None:
+            conflicts += 1
+        session.delete(snapshot)
+    device.active = True
+    _commit_required(commit)
+    return device, restored, conflicts
+
+
+@annotations_bp.route("/api/annotations/devices", methods=["GET"])
+@user_login_required
+def annotation_devices_list():
+    active_only = request.args.get("active", "").lower() == "true"
+    try:
+        devices = list_annotation_devices(
+            user_id=current_user.id, session=ub.session, active_only=active_only,
+        )
+    except (RuntimeError, SQLAlchemyError):
+        return _database_error_response("device list")
+    return jsonify({"devices": devices})
+
+
+@annotations_bp.route("/api/annotations/devices/<public_id>", methods=["PATCH"])
+@user_login_required
+def annotation_device_rename(public_id):
+    data = request.get_json(silent=True) or {}
+    try:
+        device = rename_annotation_device(
+            public_id, user_id=current_user.id, label=data.get("label"),
+            session=ub.session, commit=ub.session_commit,
+        )
+    except ValueError as error:
+        return jsonify({"error": "invalid_label", "message": str(error)}), 400
+    except (RuntimeError, SQLAlchemyError):
+        return _database_error_response("device rename")
+    if device is None:
+        abort(404)
+    return jsonify(_device_json(device))
+
+
+@annotations_bp.route("/api/annotations/devices/<public_id>/delete-preflight", methods=["GET"])
+@user_login_required
+def annotation_device_delete_preflight(public_id):
+    try:
+        found = device_annotation_counts(public_id, user_id=current_user.id, session=ub.session)
+    except (RuntimeError, SQLAlchemyError):
+        return _database_error_response("device delete preflight")
+    if found is None:
+        abort(404)
+    return jsonify(found[1])
+
+
+@annotations_bp.route("/api/annotations/devices/<public_id>", methods=["DELETE"])
+@user_login_required
+def annotation_device_delete(public_id):
+    try:
+        result = soft_delete_annotation_device(
+            public_id, user_id=current_user.id, session=ub.session, commit=ub.session_commit,
+        )
+    except (RuntimeError, SQLAlchemyError):
+        return _database_error_response("device soft-delete")
+    if result is None:
+        abort(404)
+    device, counts = result
+    return jsonify({"device": _device_json(device), **counts})
+
+
+@annotations_bp.route("/api/annotations/devices/<public_id>/restore", methods=["POST"])
+@user_login_required
+def annotation_device_restore(public_id):
+    try:
+        result = restore_annotation_device(
+            public_id, user_id=current_user.id, session=ub.session, commit=ub.session_commit,
+        )
+    except (RuntimeError, SQLAlchemyError):
+        return _database_error_response("device restore")
+    if result is None:
+        abort(404)
+    device, restored, conflicts = result
+    return jsonify({"device": _device_json(device), "restored_assignment_count": restored,
+                    "assignment_conflict_count": conflicts})
 
 
 @annotations_bp.route("/annotations/import", methods=["GET"])
@@ -76,63 +295,30 @@ def annotations_import_form():
 @user_login_required
 def annotations_import_submit():
     """Accept an uploaded ``KoboReader.sqlite``, parse the Bookmark
-    table, and INSERT each highlight into ``kobo_annotation_sync``
+    table, and merge each recoverable annotation into ``kobo_annotation_sync``
     for the current user.
 
-    Returns a JSON summary: ``{imported, skipped_existing, skipped_orphan,
-    skipped_hidden, total_seen}`` — the upload form swaps to a result
-    pane without a page reload.
+    Returns a JSON summary with new/updated and reasoned skip counts; the
+    upload form swaps to a result pane without a page reload.
     """
-    upload = request.files.get("file")
-    if not upload or not upload.filename:
-        return jsonify({"error": "no_file", "message": _("No file uploaded.")}), 400
-
-    # Size precheck via Content-Length. Some clients omit it; we also
-    # bound the actual read below.
-    content_length = request.content_length or 0
-    if content_length > MAX_UPLOAD_BYTES:
-        return jsonify({
-            "error": "too_large",
-            "message": _("File exceeds %(max)d MB.", max=MAX_UPLOAD_BYTES // (1024 * 1024)),
-        }), 413
-
-    tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb", suffix=".sqlite", delete=False
-        ) as tmp:
-            tmp_path = tmp.name
-            total = 0
-            # Stream-copy so we can cap mid-read on clients that lied
-            # about Content-Length.
-            while True:
-                chunk = upload.stream.read(64 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_UPLOAD_BYTES:
-                    tmp.close()
-                    os.unlink(tmp_path)
-                    return jsonify({
-                        "error": "too_large",
-                        "message": _("File exceeds %(max)d MB.",
-                                     max=MAX_UPLOAD_BYTES // (1024 * 1024)),
-                    }), 413
-                tmp.write(chunk)
-
-        if not looks_like_sqlite(tmp_path):
-            return jsonify({
-                "error": "not_sqlite",
-                "message": _("Uploaded file is not a SQLite database."),
-            }), 400
-
-        summary = _ingest_bookmarks(tmp_path)
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError as e:
-                log.warning("annotations: failed to remove temp %s: %s", tmp_path, e)
+        with temporary_kobo_database(
+                request.files.get("file"), request.content_length or 0) as tmp_path:
+            summary = _ingest_bookmarks(tmp_path)
+    except KoboUploadError as error:
+        messages = {
+            "no_file": _("No file uploaded."),
+            "not_sqlite": _("Uploaded file is not a SQLite database."),
+            "not_kobo": _("Uploaded database has no readable Kobo Bookmark table."),
+            "too_large": _(
+                "File exceeds %(max)d MB.",
+                max=MAX_UPLOAD_BYTES // (1024 * 1024),
+            ),
+        }
+        return jsonify({
+            "error": error.code,
+            "message": messages[error.code],
+        }), error.status_code
 
     return jsonify(summary), 200
 
@@ -142,6 +328,16 @@ def _ingest_bookmarks(sqlite_path: str) -> dict:
     from the Flask request context (current_user, ub.session,
     calibre_db). Lives so the request handler is one line; the
     actual work happens in the pure function below."""
+    origin_device_id = None
+    supplied_device = request.form.get("origin_device_id")
+    if supplied_device:
+        try:
+            from .services.device_registry import resolve_owned_device_best_effort
+            origin_device_id = resolve_owned_device_best_effort(
+                user_id=current_user.id, public_id=supplied_device,
+            )
+        except Exception:
+            log.warning("annotations: imported-device attribution failed", exc_info=True)
     return ingest_bookmarks(
         sqlite_path,
         user_id=current_user.id,
@@ -150,34 +346,188 @@ def _ingest_bookmarks(sqlite_path: str) -> dict:
             calibre_db.get_book_by_uuid(uuid) if "-" in (uuid or "") else None
         ),
         commit=ub.session_commit,
+        origin_device_id=origin_device_id,
     )
 
 
-def ingest_bookmarks(sqlite_path, user_id, session, book_lookup, commit) -> dict:
+def _bookmark_has_recoverable_content(text, note, annotation_type) -> bool:
+    """Whether a device row carries evidence of an annotation.
+
+    Kobo stores highlights in ``Text``, attached/note-only writing in
+    ``Annotation``, and dogears (whose text is empty) in ``Type``. Keep all
+    three inputs explicit: reducing this to the historical ``bool(Text)`` gate
+    makes dogears and note-only rows disappear again.
+    """
+    return any(
+        isinstance(value, str) and bool(value.strip())
+        for value in (text, note, annotation_type)
+    )
+
+
+def _parse_kobo_datetime(value):
+    """Parse a Kobo ISO-8601 clock into the DB's naive-UTC convention."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _naive_utc(value):
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _device_edit_is_newer(device_modified_at, existing) -> bool:
+    """Return whether an imported device edit may replace ``existing``.
+
+    The device must supply a valid clock later than *every* clock recording an
+    accepted state on the server. Comparing only to ``client_modified_at``
+    would let an older snapshot overwrite a later server/web edit; comparing
+    only to server receipt time would ignore the device's edit ordering. The
+    maximum is deliberately conservative because recovery must prefer a
+    reported conflict over silent loss of newer server state.
+    """
+    if device_modified_at is None:
+        return False
+    accepted_clocks = [
+        _naive_utc(getattr(existing, name, None))
+        for name in (
+            "client_modified_at", "server_modified_at", "last_synced", "created_at",
+        )
+    ]
+    watermark = max((clock for clock in accepted_clocks if clock is not None), default=None)
+    return watermark is None or device_modified_at > watermark
+
+
+def _bookmark_values(bm, content_id):
+    return (
+        bm.text,
+        bm.annotation,
+        bm.color,
+        content_id,
+        bm.start_container_path,
+        bm.start_container_child_index,
+        bm.start_offset,
+        bm.end_container_path,
+        bm.end_container_child_index,
+        bm.end_offset,
+        bm.context_string,
+        bm.chapter_progress,
+        to_storage_type(bm.annotation_type),
+    )
+
+
+def _annotation_values(row):
+    return (
+        row.highlighted_text,
+        row.note_text,
+        to_storage_color(row.highlight_color),
+        row.content_id,
+        row.start_container_path,
+        row.start_container_child_index,
+        row.start_offset,
+        row.end_container_path,
+        row.end_container_child_index,
+        row.end_offset,
+        row.context_string,
+        row.chapter_progress,
+        to_storage_type(row.annotation_type),
+    )
+
+
+def _bookmark_matches_annotation(bm, content_id, row) -> bool:
+    return not bool(row.hidden) and _bookmark_values(bm, content_id) == _annotation_values(row)
+
+
+def _apply_imported_bookmark(row, bm, content_id, *, device_modified_at,
+                             origin_device_id):
+    """Apply the content half of an already-authorised newer device edit."""
+    (
+        row.highlighted_text,
+        row.note_text,
+        row.highlight_color,
+        row.content_id,
+        row.start_container_path,
+        row.start_container_child_index,
+        row.start_offset,
+        row.end_container_path,
+        row.end_container_child_index,
+        row.end_offset,
+        row.context_string,
+        row.chapter_progress,
+        row.annotation_type,
+    ) = _bookmark_values(bm, content_id)
+    row.client_modified_at = device_modified_at
+    row.server_modified_at = datetime.now(timezone.utc)
+    row.last_synced = datetime.now(timezone.utc)
+    row.last_editor_device_id = origin_device_id
+    row.content_revision = (row.content_revision or 1) + 1
+    # Deliberately do not assign ``hidden``. Device-side deletion is not an
+    # import authority, and a recovery upload must never hide a server row.
+
+
+def ingest_bookmarks(sqlite_path, user_id, session, book_lookup, commit,
+                     origin_device_id=None) -> dict:
     """Walk the parsed bookmarks, resolve VolumeIDs via ``book_lookup``,
-    INSERT new highlights into ``kobo_annotation_sync``. Dependencies
+    merge annotations into ``kobo_annotation_sync``. Dependencies
     are explicit so this function is unit-testable without a Flask app.
 
     The annotation-backup hook fires automatically on commit so the
-    user already has a recoverable snapshot before the next import
-    overwrites anything.
+    user already has a recoverable snapshot.
+
+    Existing rows are updated only when the device's valid ``DateModified`` is
+    later than every accepted server/client modification clock on the row.
+    This deliberately favours the server on missing, malformed, equal, or
+    older device clocks: an import is a recovery operation and must not silently
+    overwrite state that may have been edited after the device snapshot.
+
+    Hidden device rows are counted but never applied. Importing device-side
+    deletion is intentionally outside this recovery path's authority.
 
     Returns a counts dict the JSON endpoint hands back to the browser.
     """
     imported = 0
+    updated = 0
     skipped_existing = 0
     skipped_orphan = 0
     skipped_hidden = 0
+    skipped_empty = 0
+    skipped_invalid = 0
+    skipped_newer_server = 0
+    skipped_invalid_content_id = 0
+    failed = 0
     total_seen = 0
 
     # Cache: VolumeID -> CW book_id (or None for not-in-library).
     # Same VolumeID often appears across many bookmarks; resolve once.
-    uuid_cache: dict[str, Optional[int]] = {}
+    uuid_cache = {}
 
     for bm in parse_kobo_bookmarks(sqlite_path):
         total_seen += 1
         if bm.hidden:
             skipped_hidden += 1
+            continue
+        if not _bookmark_has_recoverable_content(
+                bm.text, bm.annotation, bm.annotation_type):
+            skipped_empty += 1
+            continue
+        if not bm.bookmark_id or not bm.volume_id:
+            skipped_invalid += 1
+            continue
+        normalized_type = to_storage_type(bm.annotation_type)
+        if normalized_type is not None and len(normalized_type) > 32:
+            skipped_invalid += 1
             continue
 
         # Resolve VolumeID -> CW book.id. Kobo writes either a UUID or
@@ -186,24 +536,53 @@ def ingest_bookmarks(sqlite_path, user_id, session, book_lookup, commit) -> dict
         # skipped (design doc §11 row 2).
         volume_uuid = bm.volume_id
         if volume_uuid in uuid_cache:
-            book_id = uuid_cache[volume_uuid]
+            book_id, resolved_uuid = uuid_cache[volume_uuid]
         else:
             book = book_lookup(volume_uuid)
             book_id = book.id if book else None
-            uuid_cache[volume_uuid] = book_id
+            resolved_uuid = (getattr(book, "uuid", None) or volume_uuid) if book else None
+            uuid_cache[volume_uuid] = (book_id, resolved_uuid)
 
         if book_id is None:
             skipped_orphan += 1
             continue
 
-        # Dedup: (user_id, annotation_id) is already indexed; one
-        # SELECT covers the existence check.
-        existing = session.query(ub.Annotation.id).filter(
+        # Dedup on the CANONICAL key. `uq_annotation_user_book_annotation` is
+        # (user_id, book_id, annotation_id) and the live PATCH dispatcher
+        # upserts on that same triple; checking only (user_id, annotation_id)
+        # made one book's row suppress a row the schema explicitly permits in
+        # another book. `ix_annotation_user_book` covers this lookup.
+        existing = session.query(ub.Annotation).filter(
             ub.Annotation.user_id == user_id,
+            ub.Annotation.book_id == book_id,
             ub.Annotation.annotation_id == bm.bookmark_id,
         ).first()
+        from .services.annotation_content_id import normalize_content_id, ContentIdError
+        try:
+            content_id = normalize_content_id(
+                bm.content_id,
+                book_uuid=resolved_uuid,
+                allow_legacy_file_uri=True,
+                allow_kobo_device_content_id=True,
+            )
+        except ContentIdError:
+            skipped_invalid_content_id += 1
+            continue
+
+        device_modified_at = _parse_kobo_datetime(bm.date_modified)
         if existing is not None:
-            skipped_existing += 1
+            if not _device_edit_is_newer(device_modified_at, existing):
+                if _bookmark_matches_annotation(bm, content_id, existing):
+                    skipped_existing += 1
+                else:
+                    skipped_newer_server += 1
+                continue
+            _apply_imported_bookmark(
+                existing, bm, content_id,
+                device_modified_at=device_modified_at,
+                origin_device_id=origin_device_id,
+            )
+            updated += 1
             continue
 
         row = ub.Annotation(
@@ -213,7 +592,7 @@ def ingest_bookmarks(sqlite_path, user_id, session, book_lookup, commit) -> dict
             highlighted_text=bm.text,
             highlight_color=bm.color,
             note_text=bm.annotation,
-            content_id=bm.content_id,
+            content_id=content_id,
             start_container_path=bm.start_container_path,
             start_container_child_index=bm.start_container_child_index,
             start_offset=bm.start_offset,
@@ -222,24 +601,46 @@ def ingest_bookmarks(sqlite_path, user_id, session, book_lookup, commit) -> dict
             end_offset=bm.end_offset,
             context_string=bm.context_string,
             chapter_progress=bm.chapter_progress,
+            # The device's own word for what this row is, carried through
+            # unchanged (F-7e418c). The live PATCH path stores the same
+            # vocabulary from `payload["type"]`, so a row recovered from
+            # KoboReader.sqlite and the same annotation arriving over the wire
+            # now agree instead of one of them being NULL.
+            annotation_type=to_storage_type(getattr(bm, "annotation_type", None)),
             source="kobo",
+            origin_device_id=origin_device_id,
             hidden=False,
+            client_modified_at=device_modified_at,
+            server_modified_at=datetime.now(timezone.utc),
         )
         session.add(row)
         imported += 1
 
     try:
-        commit()
+        # `_commit_required` is this module's own guard for exactly this: CWNG's
+        # commit wrapper signals a rolled-back write by RETURNING False, not by
+        # raising, so a bare `commit()` reported rows as imported after writing
+        # nothing. Routing through the helper makes both failure shapes take
+        # the same path.
+        _commit_required(commit)
     except Exception as e:
         log.error("annotations: import commit failed: %s", e)
         session.rollback()
+        failed = imported + updated
         imported = 0
+        updated = 0
 
     return {
         "imported": imported,
+        "updated": updated,
         "skipped_existing": skipped_existing,
         "skipped_orphan": skipped_orphan,
         "skipped_hidden": skipped_hidden,
+        "skipped_empty": skipped_empty,
+        "skipped_invalid": skipped_invalid,
+        "skipped_newer_server": skipped_newer_server,
+        "skipped_invalid_content_id": skipped_invalid_content_id,
+        "failed": failed,
         "total_seen": total_seen,
     }
 
@@ -296,7 +697,11 @@ def _row_to_dict(row) -> dict:
         "annotation_id": row.annotation_id,
         "book_id": row.book_id,
         "highlighted_text": row.highlighted_text,
-        "highlight_color": row.highlight_color,
+        # Stored as the canonical wire hex; exports speak the display
+        # vocabulary so a Markdown/CSV/JSON dump reads as "grey", not
+        # "#A0A0A0". A colour we can't name stays whatever it is, and an
+        # absent one stays absent.
+        "highlight_color": to_display_name(row.highlight_color),
         "note_text": row.note_text,
         "content_id": row.content_id,
         "chapter_progress": row.chapter_progress,
@@ -319,8 +724,9 @@ def render_markdown(book_title: str, rows) -> str:
         quoted = "\n".join("> " + line for line in text.splitlines() or [""])
         out.append(quoted)
         meta_bits = []
-        if r.highlight_color:
-            meta_bits.append(f"color: **{r.highlight_color}**")
+        color = to_display_name(r.highlight_color)
+        if color:
+            meta_bits.append(f"color: **{color}**")
         if r.note_text:
             note_oneline = r.note_text.replace("\n", " ").strip()
             meta_bits.append(f"note: {note_oneline}")
@@ -412,14 +818,8 @@ def _resolve_epub_path(book) -> Optional[str]:
     return None
 
 
-def _ensure_cfi_range(row, book) -> Optional[str]:
-    """If ``row.cfi_range`` is missing, try to compute it on the fly
-    via P2's converter, persist back to the DB, and return the new
-    value. Returns None when computation isn't possible (no EPUB on
-    disk, malformed position data, etc.) — caller renders the
-    annotation in the sidebar without an overlay."""
-    if row.cfi_range:
-        return row.cfi_range
+def _compute_annotation_cfi(row, book) -> Optional[str]:
+    """Resolve the row's native EPUB anchor against the current book file."""
     if not row.content_id or "!!" not in (row.content_id or ""):
         return None
     epub_path = _resolve_epub_path(book)
@@ -441,17 +841,76 @@ def _ensure_cfi_range(row, book) -> Optional[str]:
     except Exception as e:
         log.warning("annotations: cfi compute failed for %s: %s", row.annotation_id, e)
         return None
-    if cfi:
-        row.cfi_range = cfi
-        try:
-            ub.session_commit()
-        except Exception as e:
-            log.error("annotations: cfi persist failed: %s", e)
-            ub.session.rollback()
     return cfi
 
 
-def _data_json_row(r, cfi, pdf_quad) -> dict:
+def _persist_cfi_range(row, cfi):
+    if not cfi or row.cfi_range == cfi:
+        return
+    row.cfi_range = cfi
+    try:
+        ub.session_commit()
+    except Exception as e:
+        log.error("annotations: cfi persist failed: %s", e)
+        ub.session.rollback()
+
+
+def _ensure_cfi_range(row, book) -> Optional[str]:
+    """Compute and cache a missing CFI, without revalidating cached rows."""
+    if row.cfi_range:
+        return row.cfi_range
+    cfi = _compute_annotation_cfi(row, book)
+    _persist_cfi_range(row, cfi)
+    return cfi
+
+
+def _resolve_annotation_anchor(row, book):
+    """Return ``(cfi, status)`` against the current file.
+
+    Native KoboSpan/child-index anchors are deliberately re-resolved even when
+    a CFI was cached earlier: a replacement KEPUB may retain the database row
+    while invalidating its original DOM anchor. CFI-only web-reader rows cannot
+    be validated server-side without epub.js, so a structurally present CFI is
+    treated as usable; the reader remains the final renderer.
+    """
+    position_type = getattr(row, "position_type", None)
+    if position_type == "unanchored":
+        # A standalone note was never placed in the book, so "unresolved" would
+        # be a lie: nothing failed. Without this branch it falls through to the
+        # CFI path, finds no cfi_range, and reports the same status as a
+        # highlight whose anchor was destroyed by a regenerated KEPUB — the UI
+        # would warn "this highlight can't be shown in the book" about a note
+        # that is not a highlight and was never meant to be shown there.
+        #
+        # Neither this resolver nor the sentinel is wrong alone; they merged
+        # without a conflict and composed into a wrong answer.
+        return None, "unanchored"
+    if position_type == "pdf_quad":
+        return None, "ok" if row.pdf_page is not None and row.pdf_quad_json else "unresolved"
+    if position_type == "comic_page":
+        return None, "ok" if row.comic_page is not None else "unresolved"
+
+    from .services.kobo_position import _extract_kobospan_id, KOBO_SELECTOR_SENTINEL
+    has_selector = bool(
+        _extract_kobospan_id(row.start_container_path or "")
+        and _extract_kobospan_id(row.end_container_path or "")
+    )
+    start_child = getattr(row, "start_container_child_index", None)
+    end_child = getattr(row, "end_container_child_index", None)
+    has_child_anchor = (
+        start_child is not None and end_child is not None
+        and start_child != KOBO_SELECTOR_SENTINEL and end_child != KOBO_SELECTOR_SENTINEL
+    )
+    if has_selector or has_child_anchor:
+        current_cfi = _compute_annotation_cfi(row, book)
+        if current_cfi:
+            _persist_cfi_range(row, current_cfi)
+            return current_cfi, "ok"
+        return row.cfi_range, "unresolved"
+    return row.cfi_range, "ok" if row.cfi_range else "unresolved"
+
+
+def _data_json_row(r, cfi, pdf_quad, device_public_ids=None, anchor_status=None) -> dict:
     """Project one annotation row to the web-reader's data.json shape.
 
     Emits the canonical KoboSpan anchor (``start_kobospan`` /
@@ -462,6 +921,11 @@ def _data_json_row(r, cfi, pdf_quad) -> dict:
     export parity. Pure + dependency-free so the payload contract is
     unit-testable without a Flask request context."""
     from .services.kobo_position import _extract_kobospan_id
+    device_public_ids = device_public_ids or {}
+    if anchor_status is None:
+        anchor_status = "ok" if (
+            cfi or pdf_quad or getattr(r, "comic_page", None) is not None
+        ) else "unresolved"
     return {
         "annotation_id": r.annotation_id,
         "cfi_range": cfi,
@@ -471,15 +935,39 @@ def _data_json_row(r, cfi, pdf_quad) -> dict:
         "end_kobospan": _extract_kobospan_id(r.end_container_path or ""),
         "end_offset": r.end_offset,
         "highlighted_text": r.highlighted_text,
-        "highlight_color": r.highlight_color or "yellow",
+        # The display token, or null. It used to say "yellow" whenever the
+        # column was NULL, which handed the reader a real-looking colour for a
+        # row that has none (a standalone note) and for one whose colour we
+        # failed to resolve. The client palettes already carry their own
+        # fallback for null, so the server no longer asserts a colour it does
+        # not have.
+        "highlight_color": to_display_name(r.highlight_color),
         "note_text": r.note_text,
         "chapter_progress": r.chapter_progress,
         "source": r.source,
+        "origin_device_id": device_public_ids.get(getattr(r, "origin_device_id", None)),
+        "assigned_device_id": device_public_ids.get(getattr(r, "assigned_device_id", None)),
+        "anchor_status": anchor_status,
         "position_type": getattr(r, "position_type", None),
         "pdf_page": getattr(r, "pdf_page", None),
         "pdf_quad": pdf_quad,
         "comic_page": getattr(r, "comic_page", None),
     }
+
+
+def _annotation_device_payload(user_id, session):
+    """Return the internal→public lookup and one rename-stable device map."""
+    devices = session.query(ub.Device).filter(ub.Device.user_id == user_id).all()
+    public_ids = {device.id: device.public_id for device in devices}
+    payload = {
+        device.public_id: {
+            "label": device.display_name,
+            "model": device.model,
+            "type": device.kind,
+        }
+        for device in devices
+    }
+    return public_ids, payload
 
 
 @annotations_bp.route("/annotations/<int:book_id>/data.json", methods=["GET"])
@@ -495,21 +983,22 @@ def annotations_data(book_id):
     """
     book = _resolve_book_or_404(book_id)
     rows = _load_user_annotations(current_user.id, book_id)
+    device_public_ids, devices = _annotation_device_payload(current_user.id, ub.session)
     out = []
     for r in rows:
         # CFI computation only applies to EPUB-origin rows. For PDF/comic
         # rows, skip the lookup — they have their own position fields.
-        cfi = None
-        if getattr(r, "position_type", None) in (None, "cfi"):
-            cfi = _ensure_cfi_range(r, book)
+        cfi, anchor_status = _resolve_annotation_anchor(r, book)
         pdf_quad = None
         if r.pdf_quad_json:
             try:
                 pdf_quad = json.loads(r.pdf_quad_json)
             except (ValueError, TypeError):
                 pdf_quad = None
-        out.append(_data_json_row(r, cfi, pdf_quad))
-    return jsonify({"annotations": out, "annotation_count": len(out)})
+        out.append(_data_json_row(
+            r, cfi, pdf_quad, device_public_ids, anchor_status=anchor_status,
+        ))
+    return jsonify({"annotations": out, "annotation_count": len(out), "devices": devices})
 
 
 @annotations_bp.route("/annotations/<int:book_id>", methods=["GET"])
@@ -582,12 +1071,19 @@ def annotations_export_json(book_id):
 # can recognize a row it should materialize on a device.
 WEBREADER_ID_PREFIX = "cwn-web-"
 
-# The colors the web reader offers — the set a Kobo round-trips (Color 0..3).
-# Anything else is rejected so we never store a color a device can't represent.
-WEBREADER_COLORS = ("yellow", "red", "green", "blue")
+# The colors the web reader's palette offers. Defined once in
+# ``services/annotation_colors`` and re-exported here for the callers that have
+# always imported it from this module.
+#
+# NOT "the set a Kobo round-trips" — that claim was wrong. A Kobo round-trips
+# yellow/pink/blue/green/grey and has no red at all (finding F-5769c9); red is
+# a CWNG web-reader colour with its own canonical hex. Widening what the reader
+# offers is a product decision, so this stays the four it has always accepted.
+WEBREADER_COLORS = WEBREADER_COLOR_NAMES
 
 
-def create_annotation(payload, *, user_id, book, session, commit):
+def create_annotation(payload, *, user_id, book, session, commit,
+                      origin_device_id=None):
     """Create a ``source='webreader'`` annotation from a reader selection.
 
     ``payload`` carries the KoboSpan anchors the reader derived from the live
@@ -605,9 +1101,12 @@ def create_annotation(payload, *, user_id, book, session, commit):
     request context — mirrors :func:`ingest_bookmarks`. Raises ``ValueError``
     on a payload with no usable anchor.
     """
-    color = (payload.get("highlight_color") or "yellow").strip().lower()
-    if color not in WEBREADER_COLORS:
-        color = "yellow"
+    # The reader sends a palette NAME; the column speaks canonical hex. Accept
+    # the name (unchanged UI contract), store the hex.
+    color_name = (payload.get("highlight_color") or "yellow").strip().lower()
+    if color_name not in WEBREADER_COLORS:
+        color_name = "yellow"
+    color = to_storage_color(color_name)
 
     # content_id is "<book_uuid>!!<chapter_file>". The reader knows the chapter
     # href but not the book uuid, so when it sends a bare chapter_filename we
@@ -619,9 +1118,67 @@ def create_annotation(payload, *, user_id, book, session, commit):
         book_uuid = getattr(book, "uuid", None)
         if chapter and book_uuid:
             content_id = f"{book_uuid}!!{chapter}"
+    if content_id is not None:
+        from .services.annotation_content_id import normalize_content_id
+        content_id = normalize_content_id(content_id, book_uuid=getattr(book, "uuid", None))
 
     start_span = (payload.get("start_kobospan") or "").strip()
     cfi_range = (payload.get("cfi_range") or "").strip()
+
+    # A standalone note (#325): a thought about the book that is not attached to
+    # any passage. Deliberately explicit rather than inferred from "no anchor
+    # supplied", because a highlight that lost its anchor is a bug and must keep
+    # raising below.
+    #
+    # It carries NO position at all — not even the "cfi"/-99 pair the CFI-only
+    # branch uses for Kobo compatibility. That pair is a sentinel meaning "web
+    # origin, no KoboSpan"; putting it on a row with nothing to point at would
+    # make the row look like a pushable highlight to any code that keys on the
+    # container fields, and the device would end up with a note at a position we
+    # invented. A Kobo cannot represent this row at all, and that is fine — it is
+    # a CWNG-native concept, marked so it can be excluded by predicate rather
+    # than guessed at.
+    #
+    # NOTE FOR ANYONE ADDING A FIELD TO WEB-READER ROWS: this is the THIRD
+    # ub.Annotation(...) constructor in this function, alongside the CFI-only
+    # branch below and the KoboSpan one after it. A field added to the other two
+    # and missed here produces a row that is valid, merges without conflict, and
+    # is silently missing that field for every standalone note. Add it in all
+    # three or none.
+    #
+    if (payload.get("position_type") or "").strip() == "unanchored":
+        note = (payload.get("note_text") or "").strip()
+        if not note:
+            raise ValueError("create_annotation: an unanchored note needs note_text")
+        progress = payload.get("chapter_progress")
+        row = ub.Annotation(
+            user_id=user_id,
+            annotation_id=WEBREADER_ID_PREFIX + uuid.uuid4().hex,
+            book_id=book.id,
+            source="webreader",
+            # No anchor: the reader's unanchored note, an object no Kobo can
+            # represent. `note` is declared web-reader-only in annotation_types
+            # for the same reason WEBREADER_RED_HEX is declared there.
+            annotation_type=type_for_webreader_annotation(has_anchor=False),
+            note_text=note,
+            # A standalone note is made on a device like any other annotation;
+            # it just cannot be placed in the book. Attribution is orthogonal to
+            # anchoring, so it carries an origin exactly like the other two.
+            origin_device_id=origin_device_id,
+            # No highlighted passage, so no colour to render on it.
+            highlighted_text=None,
+            highlight_color=None,
+            content_id=content_id,
+            position_type="unanchored",
+            # Ordering only ("roughly here in the book"), never an anchor: a
+            # future push path must not be able to take it for a position.
+            chapter_progress=float(progress) if progress is not None else None,
+            context_string=payload.get("context_string"),
+            hidden=False,
+        )
+        session.add(row)
+        _commit_required(commit)
+        return row
 
     # The SPA epub.js reader produces a portable EPUB CFI (not a KoboSpan). Accept
     # a CFI-only web-reader highlight: it stands on its cfi_range, exports like any
@@ -636,6 +1193,11 @@ def create_annotation(payload, *, user_id, book, session, commit):
             annotation_id=WEBREADER_ID_PREFIX + uuid.uuid4().hex,
             book_id=book.id,
             source="webreader",
+            # An anchored passage is a `highlight` — the DEVICE's own word for
+            # the same object, so this is not a vocabulary we invented. Note
+            # text attached to it does not make it a note.
+            annotation_type=type_for_webreader_annotation(has_anchor=True),
+            origin_device_id=origin_device_id,
             highlighted_text=payload.get("highlighted_text"),
             highlight_color=color,
             note_text=payload.get("note_text"),
@@ -652,7 +1214,7 @@ def create_annotation(payload, *, user_id, book, session, commit):
             hidden=False,
         )
         session.add(row)
-        commit()
+        _commit_required(commit)
         return row
 
     end_span = (payload.get("end_kobospan") or "").strip() or start_span
@@ -662,6 +1224,11 @@ def create_annotation(payload, *, user_id, book, session, commit):
         annotation_id=WEBREADER_ID_PREFIX + uuid.uuid4().hex,
         book_id=book.id,
         source="webreader",
+        # An anchored passage is a `highlight` — the DEVICE's own word for
+        # the same object, so this is not a vocabulary we invented. Note
+        # text attached to it does not make it a note.
+        annotation_type=type_for_webreader_annotation(has_anchor=True),
+        origin_device_id=origin_device_id,
         highlighted_text=payload.get("highlighted_text"),
         highlight_color=color,
         note_text=payload.get("note_text"),
@@ -682,13 +1249,19 @@ def create_annotation(payload, *, user_id, book, session, commit):
         _ensure_cfi_range(row, book)
     except Exception as e:  # pragma: no cover - defensive
         log.warning("annotations: cfi compute on create failed: %s", e)
-    commit()
+    _commit_required(commit)
     return row
 
 
 # Sentinel for "field not supplied" so edit can distinguish "set note to None"
 # (clear it) from "don't touch the note".
 _UNSET = object()
+
+
+class AssignmentError(ValueError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 def _find_owned_annotation(annotation_id, user_id, book_id, session):
@@ -720,12 +1293,117 @@ def edit_annotation(annotation_id, *, user_id, book_id, session, commit,
         normalized = (color or "").strip().lower()
         if normalized not in WEBREADER_COLORS:
             raise ValueError(f"edit_annotation: unsupported color {color!r}")
-        row.highlight_color = normalized
+        # Validate the name the reader sent, store the canonical hex.
+        row.highlight_color = to_storage_color(normalized)
     if note is not _UNSET:
         row.note_text = note
     row.last_synced = datetime.now(timezone.utc)
-    commit()
+    if commit is not None:
+        _commit_required(commit)
     return row
+
+
+def reassign_annotation(annotation_id, *, user_id, book_id, assigned_device_public_id,
+                        expected_routing_revision, session, commit):
+    """Change routing intent while retaining provenance and old device state."""
+    row = _find_owned_annotation(annotation_id, user_id, book_id, session)
+    if row is None:
+        raise AssignmentError("not_found")
+    if expected_routing_revision is not None:
+        if isinstance(expected_routing_revision, bool) or not isinstance(expected_routing_revision, int):
+            raise AssignmentError("invalid_revision")
+        if (row.routing_revision or 1) != expected_routing_revision:
+            raise AssignmentError("revision_conflict")
+    target = None
+    if assigned_device_public_id is not None:
+        if not isinstance(assigned_device_public_id, str):
+            raise AssignmentError("device_not_found")
+        target = _owned_device(assigned_device_public_id, user_id, session)
+        if target is None:
+            raise AssignmentError("device_not_found")
+        if not target.active:
+            raise AssignmentError("device_inactive")
+    target_id = target.id if target else None
+    old_id = row.assigned_device_id
+    if old_id == target_id:
+        if target is not None:
+            state = session.query(ub.AnnotationDeviceState).filter_by(
+                annotation_id=row.id, device_id=target.id,
+            ).first()
+            if state is None:
+                session.add(ub.AnnotationDeviceState(
+                    annotation_id=row.id, device_id=target.id,
+                    desired=True, delivery_status="pending",
+                ))
+            else:
+                state.desired = True
+        if commit is not None:
+            try:
+                _commit_required(commit)
+            except RuntimeError as error:
+                raise AssignmentError("database_error") from error
+        else:
+            session.flush()
+        return row
+    if old_id is not None:
+        old_state = session.query(ub.AnnotationDeviceState).filter_by(
+            annotation_id=row.id, device_id=old_id,
+        ).first()
+        if old_state is None:
+            old_state = ub.AnnotationDeviceState(
+                annotation_id=row.id, device_id=old_id, desired=False, delivery_status="pending",
+            )
+            session.add(old_state)
+        else:
+            old_state.desired = False
+    if target is not None:
+        new_state = session.query(ub.AnnotationDeviceState).filter_by(
+            annotation_id=row.id, device_id=target.id,
+        ).first()
+        if new_state is None:
+            new_state = ub.AnnotationDeviceState(
+                annotation_id=row.id, device_id=target.id, desired=True, delivery_status="pending",
+            )
+            session.add(new_state)
+        else:
+            new_state.desired = True
+            new_state.delivery_status = "pending"
+            new_state.last_error_code = None
+    row.assigned_device_id = target_id
+    row.routing_revision = (row.routing_revision or 1) + 1
+    if commit is not None:
+        try:
+            _commit_required(commit)
+        except RuntimeError as error:
+            raise AssignmentError("database_error") from error
+    else:
+        session.flush()
+    return row
+
+
+def bulk_reassign_annotations(items, *, user_id, assigned_device_public_id, session, commit):
+    """Apply and commit every item independently, returning mixed results."""
+    results = []
+    for item in items:
+        annotation_id = item.get("annotation_id") if isinstance(item, dict) else None
+        try:
+            if not isinstance(item, dict) or not isinstance(item.get("book_id"), int) or not annotation_id:
+                raise AssignmentError("invalid_item")
+            reassign_annotation(
+                annotation_id, user_id=user_id, book_id=item["book_id"],
+                assigned_device_public_id=assigned_device_public_id,
+                expected_routing_revision=item.get("expected_routing_revision"),
+                session=session, commit=commit,
+            )
+            results.append({"annotation_id": annotation_id, "ok": True})
+        except AssignmentError as error:
+            session.rollback()
+            results.append({"annotation_id": annotation_id, "ok": False, "error_code": error.code})
+        except Exception:
+            session.rollback()
+            log.exception("annotations: per-item reassignment failed")
+            results.append({"annotation_id": annotation_id, "ok": False, "error_code": "database_error"})
+    return results
 
 
 def delete_annotation(annotation_id, *, user_id, book_id, session, commit):
@@ -737,7 +1415,7 @@ def delete_annotation(annotation_id, *, user_id, book_id, session, commit):
         return None
     row.hidden = True
     row.last_synced = datetime.now(timezone.utc)
-    commit()
+    _commit_required(commit)
     return row
 
 
@@ -758,15 +1436,28 @@ def annotations_create(book_id):
     """Create a highlight from a web-reader selection (source='webreader')."""
     book = _resolve_book_or_404(book_id)
     payload = request.get_json(silent=True) or {}
+    origin_device_id = None
+    try:
+        from .services.device_registry import ensure_webreader_device_best_effort
+        origin_device_id = ensure_webreader_device_best_effort(user_id=current_user.id)
+    except Exception:
+        log.warning("annotations: web-reader attribution failed", exc_info=True)
     try:
         row = create_annotation(
             payload, user_id=current_user.id, book=book,
             session=ub.session, commit=ub.session_commit,
+            origin_device_id=origin_device_id,
         )
     except ValueError as e:
         return jsonify({"error": "bad_anchor", "message": str(e)}), 400
+    except (RuntimeError, SQLAlchemyError):
+        return _database_error_response("single annotation create")
     _fanout_to_sync_targets(row, book)
-    return jsonify(_data_json_row(row, row.cfi_range, None)), 201
+    # Resolve the device map, or the row we just attributed answers
+    # origin_device_id: null and the reader renders "Unknown device" for the
+    # one highlight the user just watched itself be created.
+    device_public_ids, _ = _annotation_device_payload(current_user.id, ub.session)
+    return jsonify(_data_json_row(row, row.cfi_range, None, device_public_ids)), 201
 
 
 @annotations_bp.route("/annotations/<int:book_id>/<annotation_id>", methods=["PATCH"])
@@ -781,16 +1472,57 @@ def annotations_edit(book_id, annotation_id):
     if "note_text" in data:
         kwargs["note"] = data.get("note_text")
     try:
+        if "assigned_device_id" in data:
+            reassign_annotation(
+                annotation_id, user_id=current_user.id, book_id=book_id,
+                assigned_device_public_id=data.get("assigned_device_id"),
+                expected_routing_revision=data.get("expected_routing_revision"),
+                session=ub.session, commit=None,
+            )
         row = edit_annotation(
             annotation_id, user_id=current_user.id, book_id=book_id,
             session=ub.session, commit=ub.session_commit, **kwargs,
         )
+    except AssignmentError as error:
+        ub.session.rollback()
+        status = 404 if error.code in ("not_found", "device_not_found") else (
+            409 if error.code in ("revision_conflict", "device_inactive") else (
+                500 if error.code == "database_error" else 400
+            )
+        )
+        return jsonify({"error": error.code}), status
     except ValueError as e:
+        ub.session.rollback()
         return jsonify({"error": "bad_color", "message": str(e)}), 400
+    except (RuntimeError, SQLAlchemyError):
+        return _database_error_response("single annotation update")
     if row is None:
         abort(404)
     _fanout_to_sync_targets(row, book)
-    return jsonify(_data_json_row(row, row.cfi_range, None)), 200
+    # Same map data.json uses, so BOTH device fields resolve here. Without it
+    # only assigned_device_id was patched back in below and origin_device_id
+    # answered null on a row that has one.
+    device_public_ids, _ = _annotation_device_payload(current_user.id, ub.session)
+    response = _data_json_row(row, row.cfi_range, None, device_public_ids)
+    response.update({"routing_revision": row.routing_revision})
+    return jsonify(response), 200
+
+
+@annotations_bp.route("/api/annotations/assignments/bulk", methods=["POST"])
+@user_login_required
+def annotation_assignments_bulk():
+    data = request.get_json(silent=True) or {}
+    items = data.get("items")
+    if "assigned_device_id" not in data:
+        return jsonify({"error": "missing_assigned_device_id"}), 400
+    if not isinstance(items, list) or not items or len(items) > 500:
+        return jsonify({"error": "invalid_items", "max_items": 500}), 400
+    results = bulk_reassign_annotations(
+        items, user_id=current_user.id,
+        assigned_device_public_id=data.get("assigned_device_id"),
+        session=ub.session, commit=ub.session_commit,
+    )
+    return jsonify({"results": results}), 200
 
 
 @annotations_bp.route("/annotations/<int:book_id>/<annotation_id>", methods=["DELETE"])
@@ -798,10 +1530,13 @@ def annotations_edit(book_id, annotation_id):
 def annotations_delete(book_id, annotation_id):
     """Soft-delete a highlight + tombstone any remote sync targets."""
     _resolve_book_or_404(book_id)
-    row = delete_annotation(
-        annotation_id, user_id=current_user.id, book_id=book_id,
-        session=ub.session, commit=ub.session_commit,
-    )
+    try:
+        row = delete_annotation(
+            annotation_id, user_id=current_user.id, book_id=book_id,
+            session=ub.session, commit=ub.session_commit,
+        )
+    except (RuntimeError, SQLAlchemyError):
+        return _database_error_response("single annotation delete")
     if row is None:
         abort(404)
     # Propagate the delete to any remote sync targets (Hardcover) — no-op when
@@ -810,6 +1545,9 @@ def annotations_delete(book_id, annotation_id):
         from .services import annotation_sync
         annotation_sync.dispatch_annotation_deletes(
             [annotation_id], current_user, book_id=book_id,
+            # This is an authenticated user's explicit delete, so it is
+            # authoritative across provenance rather than device-scoped.
+            deletable_sources=None,
         )
     except Exception as e:  # pragma: no cover - defensive
         log.warning("annotations: delete fan-out failed: %s", e)

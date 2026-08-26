@@ -223,7 +223,8 @@ def _load_editbooks_module(delete_key_calls):
             "_current_max_book_id": lambda: 1,
         },
     )
-    _install_stub("cwa_db", {"CWA_DB": _CwaDB})
+    cwa_db = _install_stub("cwa_db", {"CWA_DB": _CwaDB})
+    _install_stub("cps.cwa_db_loader", {"load_cwa_db": lambda: cwa_db})
     _install_stub(
         "sqlalchemy.exc",
         {
@@ -266,6 +267,10 @@ def _load_duplicates_module(delete_key_calls):
             "session": session,
         },
     )
+    constants = _install_stub(
+        "cps.constants",
+        {"SCRIPTS_DIR": str(pathlib.Path(__file__).resolve().parents[2] / "scripts")},
+    )
     helper = _install_stub("cps.helper", {"delete_book": lambda *args, **kwargs: (True, None)})
     config = _install_stub(
         "cps.config",
@@ -276,6 +281,7 @@ def _load_duplicates_module(delete_key_calls):
 
     cps.logger = logger
     cps.calibre_db = calibre_db
+    cps.constants = constants
     cps.helper = helper
     cps.config = config
     cps.db = db
@@ -313,7 +319,8 @@ def _load_duplicates_module(delete_key_calls):
             "_current_max_book_id": lambda: 1,
         },
     )
-    _install_stub("cwa_db", {"CWA_DB": _CwaDB})
+    cwa_db = _install_stub("cwa_db", {"CWA_DB": _CwaDB})
+    _install_stub("cps.cwa_db_loader", {"load_cwa_db": lambda: cwa_db})
     _install_stub(
         "sqlalchemy",
         {

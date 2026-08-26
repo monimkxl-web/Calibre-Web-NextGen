@@ -5,6 +5,7 @@ import { ChevronLeft, Save, Trash2, RefreshCw, Image as ImageIcon, Upload as Upl
 import {
   useBookMetadata, useUpdateMetadata, useBook, useMe, useDeleteFormat, useConvertFormat,
   useSetCover, useMetadataSearch, useMetadataProviders, useSetMetadataProviderActive, useAddFormat,
+  useDeleteBook,
 } from '../lib/queries';
 import { Button } from '../components/Button';
 import { MetadataTypeahead } from '../components/MetadataTypeahead';
@@ -16,6 +17,7 @@ import { formatAuthors } from '../lib/authors';
 import { ApiError, resourceUrl } from '../lib/api';
 import { useT } from '../lib/i18n';
 import styles from './EditBook.module.css';
+import { canUploadBooks } from '../lib/permissions';
 
 interface Ident { type: string; val: string }
 
@@ -97,11 +99,14 @@ export function EditBook({ id }: { id: string }) {
   const { data: meta, isLoading, error } = useBookMetadata(id);
   const update = useUpdateMetadata(id);
   const setCover = useSetCover(id);
+  const me = useMe().data;
+  const deleteBook = useDeleteBook(id);
   const [, navigate] = useLocation();
 
   const [form, setForm] = useState<FormState | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!meta) return;
@@ -221,12 +226,35 @@ export function EditBook({ id }: { id: string }) {
     });
   };
 
+  const onDeleteBook = () => {
+    if (deleteBook.isPending) return;
+    if (!window.confirm(
+      t('Delete "{title}"? This permanently removes the book and all its files from your library. This cannot be undone.', { title: form.title })
+    )) return;
+    setDeleteError(null);
+    deleteBook.mutate(undefined, {
+      onSuccess: () => navigate('/'),
+      onError: (err) =>
+        setDeleteError(err instanceof ApiError ? err.message : t('Could not delete this book.')),
+    });
+  };
+
   return (
     <main className={styles.container}>
       <Link href={`/book/${id}`} className={styles.back}>
         <ChevronLeft size={16} /> {t('Back to book')}
       </Link>
-      <h1 className={styles.title}>{t('Edit metadata')}</h1>
+      <div className={styles.pageHeader}>
+        <h1 className={styles.title}>{t('Edit metadata')}</h1>
+        {me?.role?.delete_books && (
+          <Button type="button" variant="danger" data-testid="edit-book-delete"
+            aria-label={t('Delete book')} disabled={deleteBook.isPending} onClick={onDeleteBook}>
+            <Trash2 size={16} aria-hidden="true" focusable={false} />
+            {deleteBook.isPending ? t('Deleting…') : t('Delete book')}
+          </Button>
+        )}
+      </div>
+      {deleteError && <p className={styles.deleteErr} role="alert">{deleteError}</p>}
 
       <CoverManager id={id} />
 
@@ -365,16 +393,17 @@ function MetadataFetch({ defaultQuery, onApply }:
   const seq = useRef(0);
 
   // Single search path for the normal form, the editions drill-down, and Back.
-  // `ed` is the title-level snapshot captured before drilling in; when present we
-  // keep only Hardcover edition rows (a `hardcover-id:<id>` query still fans out
-  // to every enabled provider, so other providers return noise for that string).
+  // `ed` is the title-level snapshot captured before drilling in; when present
+  // the search is restricted server-side to Hardcover, because `hardcover-id:<id>`
+  // is that provider's own syntax and reads as a literal search string to every
+  // other one (#303). The row filter below stays as a belt-and-braces guard.
   const doSearch = (q: string, ed?: { prevQuery: string; prevResults: MetaResult[] }) => {
     const term = q.trim();
     if (!term) return;
     const mine = ++seq.current;
     setErr(null);
     setQuery(term);
-    search.mutate(term, {
+    search.mutate({ query: term, providers: ed ? ['hardcover'] : undefined }, {
       onSuccess: (r) => {
         if (mine !== seq.current) return; // superseded/abandoned — ignore
         if (ed) {
@@ -686,9 +715,11 @@ function CoverManager({ id }: { id: string }) {
     });
   };
 
-  // setCover.data is the response to the most recent successful replacement,
-  // which carries a ?t=<ts> cache-buster. Falls back to the book's stable URL
-  // before any upload has happened, so a normal page load stays cacheable.
+  // setCover.data is the response to the most recent successful replacement. It
+  // carries the book's NEW ?c=<cover version>, because the endpoint now bumps
+  // last_modified — so it differs from the URL this page was rendered with.
+  // Falls back to the book's own URL before any upload, which is versioned too
+  // and therefore cacheable on a normal page load.
   const previewUrl = setCover.data?.cover_url ?? book?.cover_url;
 
   const onUrl = () => {
@@ -703,12 +734,15 @@ function CoverManager({ id }: { id: string }) {
   return (
     <section className={styles.coverSection}>
       <div className={styles.coverPreview}>
-        {/* Prefer the URL the upload returned. The cover lives at a stable
-            path (/cover/<id>/og), so after a replacement the refetched book
-            hands back a byte-identical src — React re-renders, the browser
-            serves its cached copy, and the upload looks like it did nothing
-            (#989, reported by @chloeroform). The API already answers with a
-            cache-busted URL for exactly this; it was simply being discarded. */}
+        {/* Prefer the URL the upload returned. The cover used to live at a
+            stable path, so after a replacement the refetched book handed back a
+            byte-identical src — React re-renders, the browser serves its cached
+            copy, and the upload looks like it did nothing (#989, reported by
+            @chloeroform). The API already answered with a cache-busted URL for
+            exactly this; it was simply being discarded. Cover URLs now carry
+            ?c=<version> and the endpoint bumps it, so the refetched book changes
+            too — this still prefers the response so the preview updates without
+            waiting for the refetch. */}
         {previewUrl
           ? <img src={resourceUrl(previewUrl)} alt={t('Current cover')} className={styles.coverImg} />
           : <div className={styles.coverPlaceholder}><ImageIcon size={28} /></div>}
@@ -758,7 +792,10 @@ function FormatsManager({ id }: { id: string }) {
   const targets = convertOptions?.targets ?? [];
   if (!book) return null;
   const canDelete = !!me?.role?.delete_books;
-  const canUpload = !!me?.role?.upload;
+  // #1288: "Add a format" POSTs to /api/v1/books/<id>/formats, which requires
+  // role_upload and now honours the admin's "Enable Uploads" switch. Gate the
+  // control on the same pair, or the switch turns a hidden button into a 403.
+  const canUpload = canUploadBooks(me);
 
   // Keep the selected source/target normalized to lowercase option values.
   const selectedFrom = (from || sources[0] || '').toLowerCase();

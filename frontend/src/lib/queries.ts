@@ -1,15 +1,19 @@
 import { keepPreviousData, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import type { QueryClient } from '@tanstack/react-query';
 import {
-  apiGet, apiPost, apiUpload, apiPostForm, ApiError,
+  apiGet, apiPost, apiDelete, apiUpload, apiPostForm, ApiError,
   navigateToLogout, noteSessionIdentity,
   getMetadataProviders, setMetadataProviderActive,
 } from './api';
 import { removeBookFromCache, applyBookEditToCache } from './scrollCache';
+import { settleById } from './bulkResults';
+import { createEntityListQueryOptions } from './entityListQueryOptions';
 import type { MetadataProvider, MetaSearchResponse } from './api';
 import type {
   Me, Book, BooksPage, BookDetail, EntityList, Shelf, ShelfDetail,
   SearchOptions, AdvancedSearchParams, AdvSearchResult, Account, ProfileUpdate,
   BookMetadata, MetadataUpdate, UploadResult, AdminUser, AboutInfo, TaskItem, AuthConfig,
+  NoticeInbox, KoboTwoWaySettings, KoboTwoWayBookState, KoboTwoWayUpdate,
 } from './api';
 
 /** Entity kinds the catalog can be filtered by. Singular here; the browse-list
@@ -85,6 +89,18 @@ export function useUpdateSidebar() {
   });
 }
 
+/** Queries whose response body depends on *who* is asking, and so must not
+ *  survive an identity change that happens without a page load. Today that is
+ *  /about, which withholds component versions from non-admins (#1287).
+ *
+ *  Cancel first, then remove: an in-flight request issued under the previous
+ *  identity would otherwise land after the switch and repopulate the cache with
+ *  the wrong identity's answer. */
+async function dropIdentityScopedQueries(queryClient: QueryClient) {
+  await queryClient.cancelQueries({ queryKey: ['about'] });
+  queryClient.removeQueries({ queryKey: ['about'] });
+}
+
 export function useLogin() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -100,6 +116,18 @@ export function useLogin() {
       noteSessionIdentity(!!data.role?.anonymous);
       queryClient.setQueryData(['me'], data);
       void queryClient.invalidateQueries({ queryKey: ['me'] });
+      // Signing in here does not reload the page, so anything cached under the
+      // previous identity survives. /about is one of those now — the server
+      // withholds versions from non-admins (#1287), so a guest's empty map
+      // would otherwise stick for staleTime and hide the section from the admin
+      // who just signed in. Logging out is a full navigation, so that direction
+      // clears itself.
+      //
+      // Cancel before dropping, rather than invalidating: invalidation only
+      // refetches *active* queries, so a guest request still in flight when
+      // login lands would resolve afterwards, write its empty map and clear the
+      // stale flag — leaving the admin with a fresh-looking wrong answer.
+      void dropIdentityScopedQueries(queryClient);
     },
   });
 }
@@ -139,6 +167,8 @@ export function useMagicLinkPoll() {
         noteSessionIdentity(!!data.user.role?.anonymous);
         queryClient.setQueryData(['me'], data.user);
         void queryClient.invalidateQueries({ queryKey: ['me'] });
+        // Same in-place identity switch as useLogin — drop the guest's /about.
+        void dropIdentityScopedQueries(queryClient);
       }
     },
   });
@@ -152,6 +182,7 @@ export function useDiscover(count: number, nonce: number) {
     queryKey: ['discover-strip', count, nonce],
     queryFn: () => apiGet<BooksPage>(`/api/v1/books?filter=discover&per_page=${count}`),
     staleTime: 0,
+    refetchOnWindowFocus: false,
     placeholderData: keepPreviousData,
   });
 }
@@ -228,23 +259,58 @@ export function useBooks(q: BooksQuery) {
 /** Fetch an entity-browse list (authors/series/tags/publishers/languages).
  *  `plural` is the endpoint segment (e.g. "authors"). */
 export function useEntityList(plural: string) {
-  return useQuery<EntityList>({
-    queryKey: ['entities', plural],
-    queryFn: () => apiGet<EntityList>(`/api/v1/${plural}`),
-    staleTime: 60000,
-  });
+  return useQuery<EntityList>(createEntityListQueryOptions(
+    plural,
+    () => apiGet<EntityList>(`/api/v1/${plural}`),
+  ));
+}
+
+/** The tag a rename collided with, carried on the 409 so the caller can offer
+ *  to merge into it rather than showing a dead end (#973). */
+export interface TagConflict { id: number; name: string; count: number }
+
+export interface TagWriteResult {
+  id: number;
+  name: string;
+  /** Present when the rename was resolved by folding this tag into another. */
+  merged?: boolean;
+  deleted?: boolean;
+  /** How many books moved (merge) or lost the tag (delete). */
+  books?: number;
+}
+
+/** Read the conflicting tag off a failed rename, or null if this wasn't one. */
+export function tagConflictOf(error: unknown): TagConflict | null {
+  if (!(error instanceof ApiError) || error.status !== 409) return null;
+  const conflict = error.detail?.conflict as TagConflict | undefined;
+  return conflict && typeof conflict.id === 'number' ? conflict : null;
+}
+
+function invalidateTagViews(qc: ReturnType<typeof useQueryClient>) {
+  // 'entities' un-suffixed: a merge or delete REMOVES a row from the all-tags
+  // browse list, so that list must refetch too — not just the tag's own page.
+  void qc.invalidateQueries({ queryKey: ['entities'] });
+  void qc.invalidateQueries({ queryKey: ['books'] });
+  void qc.invalidateQueries({ queryKey: ['book'] });
+  void qc.invalidateQueries({ queryKey: ['metadata'] });
 }
 
 export function useRenameTag(id: string | number) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (name: string) => apiPost<{ id: number; name: string }>(`/api/v1/tags/${id}`, { name }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['entities', 'tags'] });
-      void qc.invalidateQueries({ queryKey: ['books'] });
-      void qc.invalidateQueries({ queryKey: ['book'] });
-      void qc.invalidateQueries({ queryKey: ['metadata'] });
-    },
+    // `merge` is only sent when explicitly true — the server refuses anything
+    // else, and a merge cannot be undone.
+    mutationFn: ({ name, merge }: { name: string; merge?: boolean }) =>
+      apiPost<TagWriteResult>(`/api/v1/tags/${id}`, merge === true ? { name, merge: true } : { name }),
+    onSuccess: () => invalidateTagViews(qc),
+  });
+}
+
+export function useDeleteTag(id: string | number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiDelete<TagWriteResult>(`/api/v1/tags/${id}`),
+    onSuccess: () => invalidateTagViews(qc),
   });
 }
 
@@ -516,6 +582,7 @@ export interface SecurityConfig {
   ldap: SecurityLdap;
   oauth: {
     redirect_host: string; disable_standard_login: boolean;
+    enable_oauth_auto_forward: boolean;
     enable_group_admin_management: boolean; generic: SecurityOauthGeneric;
     providers: { name: string; client_id: string; has_secret: boolean; active: boolean }[];
   };
@@ -530,7 +597,8 @@ export interface SecurityUpdate {
   remote_login?: boolean;
   ldap?: Partial<Omit<SecurityLdap, 'has_password'>> & { serv_password?: string };
   oauth?: {
-    redirect_host?: string; disable_standard_login?: boolean; enable_group_admin_management?: boolean;
+    redirect_host?: string; disable_standard_login?: boolean; enable_oauth_auto_forward?: boolean;
+    enable_group_admin_management?: boolean;
     generic?: Partial<Omit<SecurityOauthGeneric, 'has_secret' | 'active'>> & { client_secret?: string };
     providers?: { name: string; client_id?: string; client_secret?: string }[];
   };
@@ -583,25 +651,26 @@ export function useBulkActions() {
     void qc.invalidateQueries({ queryKey: ['books'] });
     void qc.invalidateQueries({ queryKey: ['shelves'] });
   };
-  const settle = (ps: Promise<unknown>[]) => Promise.allSettled(ps);
-
   const markRead = useMutation({
     mutationFn: (v: { ids: number[]; read: boolean }) =>
-      settle(v.ids.map((id) => apiPost(`/api/v1/books/${id}/read`, { read: v.read }))),
+      settleById(v.ids, (id) => apiPost(`/api/v1/books/${id}/read`, { read: v.read })),
     onSuccess: refresh,
   });
   const addToShelf = useMutation({
     mutationFn: (v: { ids: number[]; shelfId: number }) =>
       // tolerate 409 (already on shelf) per book
-      settle(v.ids.map((id) => apiPost(`/api/v1/shelves/${v.shelfId}/books/${id}`).catch(() => null))),
+      settleById(v.ids, (id) => apiPost(`/api/v1/shelves/${v.shelfId}/books/${id}`).catch((err) => {
+        if (err instanceof ApiError && err.status === 409) return null;
+        throw err;
+      })),
     onSuccess: refresh,
   });
   const remove = useMutation({
-    mutationFn: (ids: number[]) => settle(ids.map((id) => apiPost(`/api/v1/books/${id}/delete`))),
-    onSuccess: (_data, ids) => {
+    mutationFn: (ids: number[]) => settleById(ids, (id) => apiPost(`/api/v1/books/${id}/delete`)),
+    onSuccess: ({ succeededIds }) => {
       // Evict deleted books from every cached catalog snapshot so a later
       // scroll-restore can't resurrect them as ghost cards (#578).
-      ids.forEach(removeBookFromCache);
+      succeededIds.forEach(removeBookFromCache);
       refresh();
     },
   });
@@ -609,7 +678,7 @@ export function useBulkActions() {
   // the per-book metadata endpoint (replace semantics for the filled fields).
   const setMetadata = useMutation({
     mutationFn: (v: { ids: number[]; fields: MetadataUpdate }) =>
-      settle(v.ids.map((id) => apiPost(`/api/v1/books/${id}/metadata`, v.fields))),
+      settleById(v.ids, (id) => apiPost(`/api/v1/books/${id}/metadata`, v.fields)),
     onSuccess: refresh,
   });
   return { markRead, addToShelf, remove, setMetadata };
@@ -780,10 +849,15 @@ export function useConvertFormat(id: string | number) {
   });
 }
 
-/** Search online metadata providers (reuses the legacy /metadata/search). */
+/** Search online metadata providers (reuses the legacy /metadata/search).
+ *  `providers` restricts the run to specific provider ids — used by the
+ *  editions drill-down, whose query is one provider's own identifier syntax
+ *  and means nothing to the rest (#303). Omit it for a normal search. */
 export function useMetadataSearch() {
   return useMutation({
-    mutationFn: (query: string) => apiPostForm<MetaSearchResponse>('/metadata/search', { query }),
+    mutationFn: ({ query, providers }: { query: string; providers?: string[] }) =>
+      apiPostForm<MetaSearchResponse>('/metadata/search',
+        providers?.length ? { query, providers: providers.join(',') } : { query }),
   });
 }
 
@@ -856,6 +930,16 @@ export interface ReaderSettings {
 const retryUnlessUnauthorized = (failureCount: number, error: unknown) =>
   !(error instanceof ApiError && error.status === 401) && failureCount < 3;
 
+/** Is re-sending this request capable of changing the answer? (#1318)
+ *
+ *  A 5xx from a write route means the server tried and the transaction did not
+ *  land — typically SQLite contention — so the same request a moment later
+ *  usually succeeds. A 4xx is a verdict on the request itself (unauthenticated,
+ *  CSRF, malformed) and re-sending it unchanged just repeats the answer. A
+ *  network-level failure carries no status at all and is worth another try. */
+export const isWorthResending = (error: unknown) =>
+  !(error instanceof ApiError) || error.status >= 500;
+
 export function useReaderSettings() {
   return useQuery<{ reader: ReaderSettings }>({
     queryKey: ['reader-settings'],
@@ -884,8 +968,18 @@ export function useBookmark(bookId: string | number, format = 'epub') {
 
 export function useSaveBookmark(bookId: string | number) {
   return useMutation({
-    mutationFn: (vars: { format: string; bookmark: string }) =>
+    // `percentage` (#324) is the portable half of the position: the server hands
+    // it to the shared Kobo/KOReader carrier so browser reading reaches the
+    // user's devices. Omitted until epub.js has generated locations.
+    mutationFn: (vars: { format: string; bookmark: string; percentage?: number }) =>
       apiPost(`/api/v1/books/${bookId}/bookmark`, vars),
+    // #1318: deliberately NO react-query `retry` here. The route now answers
+    // 5xx when the write did not land, which is worth re-sending — but a
+    // built-in retry re-sends the SAME variables, and the reader fires a save
+    // every 800ms while paging. A retry of the position from three pages ago
+    // can therefore land after the current one and move the user backwards.
+    // The caller retries instead, re-reading the latest position each time
+    // (see Reader.tsx), so what goes out is never stale.
   });
 }
 
@@ -938,6 +1032,50 @@ export function useRevokeAppPassword() {
   return useMutation({
     mutationFn: (id: number) => apiPost(`/api/v1/account/app-passwords/${id}/delete`),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['account'] }),
+  });
+}
+
+// ── Kobo two-way annotation sync (Stage 0 — preferences over a dead switch) ──
+
+const KOBO_TWO_WAY_KEY = ['kobo-two-way-annotations'] as const;
+
+export function useKoboTwoWayAnnotations(options?: { enabled?: boolean }) {
+  return useQuery<KoboTwoWaySettings>({
+    queryKey: KOBO_TWO_WAY_KEY,
+    queryFn: () => apiGet<KoboTwoWaySettings>('/api/v1/account/kobo-two-way-annotations'),
+    enabled: options?.enabled ?? true,
+  });
+}
+
+/** Find one book's state inside the settings payload (book pages' chip). */
+export function selectKoboTwoWayBook(
+  data: KoboTwoWaySettings | undefined,
+  bookId: number,
+): KoboTwoWayBookState | undefined {
+  return data?.books.find((b) => b.book_id === bookId);
+}
+
+export function useUpdateKoboTwoWayAnnotations() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: KoboTwoWayUpdate) =>
+      apiPost<KoboTwoWaySettings>('/api/v1/account/kobo-two-way-annotations', vars),
+    onSuccess: (data) => qc.setQueryData(KOBO_TWO_WAY_KEY, data),
+  });
+}
+
+export function useSetKoboTwoWayBook() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { book_id: number; enabled: boolean }) =>
+      apiPost<{ book: KoboTwoWayBookState }>('/api/v1/account/kobo-two-way-annotations/books', vars),
+    onSuccess: (data) => {
+      qc.setQueryData<KoboTwoWaySettings>(KOBO_TWO_WAY_KEY, (old) =>
+        old
+          ? { ...old, books: old.books.map((b) => (b.book_id === data.book.book_id ? data.book : b)) }
+          : old,
+      );
+    },
   });
 }
 
@@ -1065,7 +1203,19 @@ export function useToggleMagicShelfKoboSync(id: string | number) {
   });
 }
 
-export interface MagicShelfItem { id: number; name: string; icon: string; is_public: boolean; is_owner: boolean; is_system: boolean; kobo_sync?: boolean }
+export interface MagicShelfItem {
+  id: number;
+  name: string;
+  icon: string;
+  is_public: boolean;
+  is_owner: boolean;
+  is_system: boolean;
+  kobo_sync?: boolean;
+  can_edit: boolean;
+  can_delete: boolean;
+  can_duplicate: boolean;
+  can_kobo_sync: boolean;
+}
 
 export function useMagicShelves() {
   return useQuery<{ items: MagicShelfItem[] }>({
@@ -1076,8 +1226,7 @@ export function useMagicShelves() {
 }
 
 export function useMagicShelfBooks(id: string | number, page = 1) {
-  return useQuery<{ id: number; name: string; icon: string; is_owner: boolean; is_system: boolean;
-    kobo_sync?: boolean } & BooksPage>({
+  return useQuery<MagicShelfItem & BooksPage>({
     queryKey: ['magicshelf', String(id), page],
     queryFn: () => apiGet(`/api/v1/magicshelf/${id}?page=${page}`),
     enabled: String(id).length > 0,
@@ -1134,6 +1283,36 @@ export function useDismissDuplicate() {
     mutationFn: (groupHash: string) =>
       apiPost(`/duplicates/dismiss/${encodeURIComponent(groupHash)}`),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['duplicates'] }),
+  });
+}
+
+// ── Generic user notices ───────────────────────────────────────────────────
+
+export function useNotices(bookId?: string | number) {
+  const suffix = bookId == null ? '' : `?book_id=${encodeURIComponent(String(bookId))}`;
+  return useQuery<NoticeInbox>({
+    queryKey: ['notices', bookId == null ? 'all' : String(bookId)],
+    queryFn: () => apiGet<NoticeInbox>(`/api/v1/notices${suffix}`),
+  });
+}
+
+export function useDismissNotice() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (noticeId: number) =>
+      apiPost<{ dismissed: number; remaining: number }>(`/api/v1/notices/${noticeId}/dismiss`),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['notices'] }),
+  });
+}
+
+export function useDismissNotices() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (noticeIds: number[]) =>
+      apiPost<{ dismissed: number; remaining: number }>('/api/v1/notices/dismiss', {
+        notice_ids: noticeIds,
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['notices'] }),
   });
 }
 

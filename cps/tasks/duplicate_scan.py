@@ -5,7 +5,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # See CONTRIBUTORS for full list of authors.
 
-import sys
 from datetime import datetime, timezone
 from sqlalchemy import func
 from flask_babel import lazy_gettext as N_
@@ -23,10 +22,8 @@ from cps.duplicate_index import (
 from cps.services.worker import CalibreTask, STAT_CANCELLED, STAT_ENDED
 from cps.ub import init_db_thread
 
-# Access CWA DB (scripts path)
-if '/app/calibre-web-automated/scripts/' not in sys.path:
-    sys.path.insert(1, '/app/calibre-web-automated/scripts/')
-from cwa_db import CWA_DB
+from cps.cwa_db_loader import load_cwa_db
+CWA_DB = load_cwa_db().CWA_DB
 
 
 def _cooldown_remaining_minutes(cur, cooldown_minutes, now=None):

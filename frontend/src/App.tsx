@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, type ReactNode } from 'react';
-import { Router, Route, Switch, useLocation } from 'wouter';
+import { Router, Route, Switch, useLocation, useSearch } from 'wouter';
 import { RouteA11y } from './lib/a11y/useRouteA11y';
 import { BASE_PREFIX, type AdvancedSearchParams } from './lib/api';
 import { bodyFontStack, displayFontStack } from './lib/fonts';
@@ -15,6 +15,7 @@ import { Shelves } from './pages/Shelves';
 import { Shelf } from './pages/Shelf';
 import { AdvancedSearch } from './pages/AdvancedSearch';
 import { Account } from './pages/Account';
+import { Devices } from './pages/Devices';
 import { EditBook } from './pages/EditBook';
 import { CoverPicker } from './pages/CoverPicker';
 import { Upload } from './pages/Upload';
@@ -33,6 +34,7 @@ import { SpinnerCentered } from './components/Spinner';
 import { I18nProvider } from './lib/i18n';
 import { usePostAuthRedirect } from './lib/authRedirect';
 import { AUTH_ROUTES, SPA_ROUTES } from './lib/routes';
+import { recordOrigin } from './lib/backLink';
 
 // The reader pulls in epub.js (large) — load it only when a book is opened so it
 // stays out of the initial bundle.
@@ -57,6 +59,13 @@ function RouteBoundary({ children }: { children: ReactNode }) {
       {children}
     </RoutedErrorBoundary>
   );
+}
+
+function OriginTracker() {
+  const [location] = useLocation();
+  const search = useSearch();
+  useEffect(() => { recordOrigin(location, search); }, [location, search]);
+  return null;
 }
 
 // A saved default view (#498) FILTERS the library; it does not replace it with
@@ -139,13 +148,22 @@ export function App() {
     <I18nProvider locale={me.locale}>
     <Router base={ROUTER_BASE}>
       <RouteA11y instanceName={me.instance_name} />
+      <OriginTracker />
       <RouteBoundary>
       <Switch>
         {/* Full-screen reader — outside the app shell (no sidebar/topbar). */}
         <Route path={SPA_ROUTES.reader}>
           {(p) => (
             <Suspense fallback={<SpinnerCentered size={40} />}>
-              <Reader id={p.id} />
+              {/* Keyed by book id: a different book is a different reading
+                  session, so it must get a fresh component instance. Without
+                  this, wouter reuses the element across an id change and the
+                  reader's refs (last CFI, last percentage, pending save timer)
+                  survive into the next book — which would post one book's
+                  position under another book's id (#324). A format switch on
+                  the SAME book keeps the key and reuses the instance, which is
+                  the behaviour the rendition-rebuild effect already expects. */}
+              <Reader key={p.id} id={p.id} />
             </Suspense>
           )}
         </Route>
@@ -226,6 +244,7 @@ export function App() {
 
           {/* Account / settings */}
           <Route path={SPA_ROUTES.account}>{() => <Account />}</Route>
+          <Route path={SPA_ROUTES.devices}>{() => <Devices />}</Route>
 
           {/* Upload */}
           <Route path={SPA_ROUTES.upload}>{() => <Upload />}</Route>

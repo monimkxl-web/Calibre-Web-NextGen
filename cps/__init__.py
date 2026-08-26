@@ -5,8 +5,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # See CONTRIBUTORS for full list of authors.
 
-__package__ = "cps"
-
 import sys
 import os
 import mimetypes
@@ -21,7 +19,6 @@ from . import constants
 from .cli import CliParameter
 from .reverseproxy import ReverseProxied
 from .server import WebServer
-from .dep_check import dependency_check
 from .updater import Updater
 from . import config_sql
 from . import cache_buster
@@ -67,6 +64,7 @@ mimetypes.add_type('text/css', '.css')
 mimetypes.add_type('application/x-ms-reader', '.lit')
 mimetypes.add_type('text/javascript; charset=UTF-8', '.js')
 mimetypes.add_type('application/vnd.adobe.adept+xml', '.acsm')
+mimetypes.add_type('application/vnd.readium.lcp.license.v1.0+json', '.lcpl')
 mimetypes.add_type('application/vnd.amazon.ebook', '.kfx')
 mimetypes.add_type('application/zip', '.kfx-zip')
 
@@ -196,6 +194,13 @@ def create_app():
     from .calibre_init import init_calibre_db_from_config
     init_calibre_db_from_config(config, cli_param.settings_path)
     calibre_db.init_db()
+    # The annotation content-id backfill needs both databases: app.db owns the
+    # annotation, while metadata.db is authoritative for book UUID. Running it
+    # earlier would let a filename choose the book and can cross-link rows.
+    ub.backfill_annotation_content_ids(
+        ub.session.bind,
+        lambda book_id: getattr(calibre_db.get_book(book_id), "uuid", None),
+    )
 
     updater_thread.init_updater(config, web_server)
     # Perform dry run of updater and exit afterward
@@ -203,21 +208,6 @@ def create_app():
         updater_thread.dry_run()
         sys.exit(0)
     updater_thread.start()
-    requirements = dependency_check()
-    for res in requirements:
-        if res['found'] == "not installed":
-            message = ('Cannot import {name} module, it is needed to run calibre-web, '
-                       'please install it using "pip install {name}"').format(name=res["name"])
-            log.info(message)
-            print("*** " + message + " ***")
-            web_server.stop(True)
-            sys.exit(8)
-    for res in requirements + dependency_check(True):
-        log.info('*** "{}" version does not meet the requirements. '
-                 'Should: {}, Found: {}, please consider installing required version ***'
-                 .format(res['name'],
-                         res['target'],
-                         res['found']))
     app.wsgi_app = ReverseProxied(app.wsgi_app)
 
     if os.environ.get('FLASK_DEBUG'):
@@ -261,11 +251,24 @@ def create_app():
         app.config.update(RATELIMIT_STORAGE_URI=config.config_limiter_uri)
         if config.config_limiter_options != "":
             app.config.update(RATELIMIT_STORAGE_OPTIONS=config.config_limiter_options)
+    else:
+        # No backend configured, so we get the in-memory one. Say so rather
+        # than leaving the key unset: flask_limiter warns on every startup
+        # when nothing is specified, because an implicit in-memory backend is
+        # wrong for the multi-worker deployments it usually sees. This server
+        # is single-process, so those counters are shared by every handler
+        # that reads them and the backend is right.
+        #
+        # This belongs here and not on the Limiter(...) constructor. A
+        # constructor storage_uri outranks app.config, so it would quietly
+        # override the admin's own "Limiter Backend" setting above and drop
+        # them onto memory storage with no error.
+        app.config.update(RATELIMIT_STORAGE_URI="memory://")
     try:
         limiter.init_app(app)
     except Exception as e:
         log.error('Wrong Flask Limiter configuration, falling back to default: {}'.format(e))
-        app.config.update(RATELIMIT_STORAGE_URI=None)
+        app.config.update(RATELIMIT_STORAGE_URI="memory://")
         limiter.init_app(app)
 
     # Register scheduled tasks

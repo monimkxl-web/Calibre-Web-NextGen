@@ -15,6 +15,22 @@ interface BulkBarProps {
   onChanged?: () => void;
 }
 
+export function BulkSelectionBar({ count, onClear, children, sticky = false }: {
+  count: number; onClear: () => void; children: React.ReactNode; sticky?: boolean;
+}) {
+  const t = useT();
+  return (
+    <div className={`${styles.bar} ${sticky ? styles.sticky : ''}`} role="region"
+      aria-label={t('{n} selected', { n: count })}>
+      <span className={styles.count}>{t('{n} selected', { n: count })}</span>
+      <div className={styles.actions}>{children}</div>
+      <button className={styles.clear} onClick={onClear} aria-label={t('Clear selection')}>
+        <X size={18} aria-hidden="true" focusable={false} />
+      </button>
+    </div>
+  );
+}
+
 /** Floating action bar for the catalog's multi-select mode. Fans each action
  *  out over the selected book ids via the existing per-book endpoints. */
 export function BulkBar({ ids, onClear, onChanged }: BulkBarProps) {
@@ -61,21 +77,41 @@ export function BulkBar({ ids, onClear, onChanged }: BulkBarProps) {
   const onDelete = () => {
     if (!window.confirm(t('Delete {n} book(s)? This cannot be undone.', { n: count }))) return;
     remove.mutate(ids, {
-      onSuccess: () => { announce(t('{n} book(s) deleted.', { n: count })); onChanged?.(); onClear(); },
+      onSuccess: (result) => {
+        const succeeded = result.succeededIds.length;
+        const failed = result.failedIds.length;
+        announce(failed
+          ? t('{succeeded} book(s) deleted; {failed} failed.', { succeeded, failed })
+          : t('{n} book(s) deleted.', { n: succeeded }), { assertive: failed > 0 });
+        if (succeeded) onChanged?.();
+        if (!failed) onClear();
+      },
     });
   };
 
   const doMarkRead = (read: boolean) =>
     markRead.mutate({ ids, read }, {
-      onSuccess: () => {
-        announce(read ? t('{n} marked as read.', { n: count }) : t('{n} marked as unread.', { n: count }));
-        onChanged?.();
+      onSuccess: (result) => {
+        const succeeded = result.succeededIds.length;
+        const failed = result.failedIds.length;
+        announce(failed
+          ? t('{succeeded} updated; {failed} failed.', { succeeded, failed })
+          : (read ? t('{n} marked as read.', { n: succeeded }) : t('{n} marked as unread.', { n: succeeded })),
+        { assertive: failed > 0 });
+        if (succeeded) onChanged?.();
       },
     });
 
   const doAddToShelf = (shelfId: number) => {
     addToShelf.mutate({ ids, shelfId }, {
-      onSuccess: () => { announce(t('{n} book(s) added to the shelf.', { n: count })); onChanged?.(); },
+      onSuccess: (result) => {
+        const succeeded = result.succeededIds.length;
+        const failed = result.failedIds.length;
+        announce(failed
+          ? t('{succeeded} added to the shelf; {failed} failed.', { succeeded, failed })
+          : t('{n} book(s) added to the shelf.', { n: succeeded }), { assertive: failed > 0 });
+        if (succeeded) onChanged?.();
+      },
     });
     setShelfOpen(false);
   };
@@ -91,11 +127,17 @@ export function BulkBar({ ids, onClear, onChanged }: BulkBarProps) {
     if (meta.authors.trim()) fields.authors = meta.authors.trim();
     if (Object.keys(fields).length === 0) return;
     setMetadata.mutate({ ids, fields }, {
-      onSuccess: () => {
-        announce(t('Metadata applied to {n} book(s).', { n: count }));
-        onChanged?.();
-        setMetaOpen(false);
-        setMeta({ tags: '', series: '', publishers: '', languages: '', authors: '' });
+      onSuccess: (result) => {
+        const succeeded = result.succeededIds.length;
+        const failed = result.failedIds.length;
+        announce(failed
+          ? t('Metadata applied to {succeeded}; {failed} failed.', { succeeded, failed })
+          : t('Metadata applied to {n} book(s).', { n: succeeded }), { assertive: failed > 0 });
+        if (succeeded) onChanged?.();
+        if (!failed) {
+          setMetaOpen(false);
+          setMeta({ tags: '', series: '', publishers: '', languages: '', authors: '' });
+        }
       },
     });
   };
@@ -122,10 +164,7 @@ export function BulkBar({ ids, onClear, onChanged }: BulkBarProps) {
         </button>
       </div>
     )}
-    <div className={styles.bar} role="toolbar" aria-label={t('Bulk actions')}>
-      <span className={styles.count}>{t('{n} selected', { n: count })}</span>
-
-      <div className={styles.actions}>
+    <BulkSelectionBar count={count} onClear={onClear}>
         <button className={styles.action} disabled={busy}
           onClick={() => doMarkRead(true)}>
           <CheckCheck size={15} aria-hidden="true" focusable={false} /> {t('Mark read')}
@@ -174,12 +213,7 @@ export function BulkBar({ ids, onClear, onChanged }: BulkBarProps) {
         )}
 
         {busy && <Spinner size={16} />}
-      </div>
-
-      <button className={styles.clear} onClick={onClear} aria-label={t('Clear selection')}>
-        <X size={18} aria-hidden="true" focusable={false} />
-      </button>
-    </div>
+    </BulkSelectionBar>
     </>
   );
 }
